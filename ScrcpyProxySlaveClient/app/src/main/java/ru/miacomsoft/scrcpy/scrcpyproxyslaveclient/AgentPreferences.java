@@ -6,11 +6,20 @@ import android.content.SharedPreferences;
 /**
  * Persistent-настройки Android-агента.
  * <p>
- * Хранятся в {@link SharedPreferences} (файл {@code agent_prefs}). Здесь же —
- * ключевой для задачи флаг {@link #isAutoConnect()}, который взводится, когда
- * пользователь явно нажал «Подключиться к серверу», и сбрасывается, когда он
- * нажал «Отключиться». Именно по этому флагу {@link BootReceiver} решает,
- * поднимать ли {@link AgentService} после перезагрузки.
+ * Хранятся в {@link SharedPreferences} (файл {@code agent_prefs}).
+ * <p>
+ * Два независимых флага:
+ * <ul>
+ *   <li>{@link #isAutoConnect()} — «сервис должен быть подключён к relay сейчас».
+ *       Взводится кнопкой «Подключиться», сбрасывается кнопкой «Отключиться»
+ *       и при {@code ACTION_STOP}.</li>
+ *   <li>{@link #isAutostart()} — «сервис должен подниматься после перезагрузки ОС
+ *       и автоматически подключаться». Управляется чекбоксом в UI, читается
+ *       {@link BootReceiver}.</li>
+ * </ul>
+ * При включённом {@code autostart} {@link BootReceiver} шлёт
+ * {@code AgentService.ACTION_START}, что приводит к {@code autoConnect = true}
+ * и подключению к relay.
  */
 public final class AgentPreferences {
 
@@ -22,6 +31,7 @@ public final class AgentPreferences {
     private static final String K_PASS            = "device_pass";
     private static final String K_LOCAL_ADBD_PORT = "local_adbd_port";
     private static final String K_AUTO_CONNECT    = "auto_connect";
+    private static final String K_AUTOSTART       = "autostart";
     private static final String K_AUTO_APPROVE    = "auto_approve";
     private static final String K_LAST_SESSION    = "last_session";
 
@@ -84,15 +94,45 @@ public final class AgentPreferences {
     }
 
     // ------------------------------------------------------------------
-    // Флаги автозапуска и автоодобрения
+    // Флаг «подключён сейчас»
     // ------------------------------------------------------------------
 
+    /**
+     * true — сервис должен быть подключён к relay прямо сейчас.
+     * Взводится кнопкой «Подключиться», сбрасывается кнопкой «Отключиться»
+     * и командой {@code ACTION_STOP}.
+     */
     public boolean isAutoConnect() {
         return prefs.getBoolean(K_AUTO_CONNECT, false);
     }
 
     public void setAutoConnect(boolean v) {
         prefs.edit().putBoolean(K_AUTO_CONNECT, v).apply();
+    }
+
+    // ------------------------------------------------------------------
+    // Флаг «автозапуск после перезагрузки»
+    // ------------------------------------------------------------------
+
+    /**
+     * true — после перезагрузки ОС / обновления пакета {@link BootReceiver}
+     * поднимет {@link AgentService}, который автоматически подключится к relay.
+     * <p>
+     * Миграция: если ключ {@code autostart} ещё не сохранялся (первый запуск
+     * после обновления с версии без автозапуска), возвращаем текущее значение
+     * {@link #isAutoConnect()} — чтобы старые пользователи, у которых уже стоял
+     * {@code auto_connect = true}, не потеряли автозапуск.
+     */
+    public boolean isAutostart() {
+        if (prefs.contains(K_AUTOSTART)) {
+            return prefs.getBoolean(K_AUTOSTART, false);
+        }
+        // Миграция со старой версии, где отдельного флага не было.
+        return prefs.getBoolean(K_AUTO_CONNECT, false);
+    }
+
+    public void setAutostart(boolean v) {
+        prefs.edit().putBoolean(K_AUTOSTART, v).apply();
     }
 
     /**

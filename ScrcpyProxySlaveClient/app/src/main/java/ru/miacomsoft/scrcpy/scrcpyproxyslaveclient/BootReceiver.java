@@ -9,10 +9,16 @@ import android.util.Log;
 /**
  * Автозапуск агента после перезагрузки / обновления приложения.
  * <p>
- * Единственное условие — {@link AgentPreferences#isAutoConnect()} == {@code true}.
- * Это флаг взводится, когда пользователь нажал «Подключиться к серверу», и
- * сбрасывается, когда нажал «Отключиться». Если настройки при этом ещё и валидны
- * ({@link AgentPreferences#isConfigured()}), поднимаем {@link AgentService}.
+ * Условия для запуска {@link AgentService}:
+ * <ul>
+ *   <li>{@link AgentPreferences#isAutostart()} == {@code true} —
+ *       пользователь включил чекбокс «Запускать автоматически после
+ *       перезагрузки» в UI;</li>
+ *   <li>{@link AgentPreferences#isConfigured()} == {@code true} —
+ *       заполнены все обязательные настройки (host/port/name/pass/adbd-port).</li>
+ * </ul>
+ * Шлём {@code ACTION_START}: сервис в {@code onStartCommand} взведёт
+ * {@code autoConnect = true} и начнёт подключение к relay.
  * <p>
  * На Android 8+ фоновый старт сервиса запрещён, но для BOOT_COMPLETED сделано
  * исключение через {@code startForegroundService()}.
@@ -32,17 +38,17 @@ public class BootReceiver extends BroadcastReceiver {
         }
 
         AgentPreferences prefs = AgentPreferences.of(context);
-        boolean auto = prefs.isAutoConnect();
+        boolean autostart  = prefs.isAutostart();
         boolean configured = prefs.isConfigured();
-        Log.i(TAG, "action=" + action + " autoConnect=" + auto
+        Log.i(TAG, "action=" + action + " autostart=" + autostart
                 + " configured=" + configured);
 
-        if (!auto) {
-            Log.i(TAG, "autoConnect=false — сервис не запускаем");
+        if (!autostart) {
+            Log.i(TAG, "autostart=false — сервис не запускаем");
             return;
         }
         if (!configured) {
-            Log.w(TAG, "autoConnect=true, но настройки не заполнены — пропускаем");
+            Log.w(TAG, "autostart=true, но настройки не заполнены — пропускаем");
             return;
         }
 
@@ -53,6 +59,6 @@ public class BootReceiver extends BroadcastReceiver {
         } else {
             context.startService(svc);
         }
-        Log.i(TAG, "AgentService.requestStart отправлен");
+        Log.i(TAG, "AgentService ACTION_START отправлен по автозапуску");
     }
 }

@@ -33,12 +33,19 @@ public class MainActivity extends AppCompatActivity {
 
     // --- UI ---
     private EditText hostEt, portEt, nameEt, passEt, localPortEt;
-    private MaterialCheckBox cbAutoApprove;
+    private MaterialCheckBox cbAutostart, cbAutoApprove;
     private Button saveBtn, connectBtn, disconnectBtn, btnBatteryOpt, btnAutostart;
     private TextView statusTv, autoStateTv;
 
     // --- Данные ---
     private AgentPreferences prefs;
+
+    /**
+     * Защита от рекурсии: когда мы программно откатываем чекбокс автозапуска
+     * в false из {@link #onAutostartToggled(boolean)}, его listener снова
+     * вызовется — флаг блокирует повторную обработку.
+     */
+    private boolean suppressAutostartCallback = false;
 
     // --- Подписка на статус ---
     private final AgentService.StatusListener statusListener = this::onAgentStatus;
@@ -59,8 +66,8 @@ public class MainActivity extends AppCompatActivity {
         prefs = AgentPreferences.of(this);
 
         bindViews();
-        loadSettings();
-        bindActions();
+        loadSettings();      // здесь ставим setChecked — listener ещё не висит
+        bindActions();       // здесь вешаем listener — безопасно
         handleIntentExtras(getIntent());
         requestNotificationsPermissionIfNeeded();
     }
@@ -96,6 +103,7 @@ public class MainActivity extends AppCompatActivity {
         nameEt          = findViewById(R.id.et_device_name);
         passEt          = findViewById(R.id.et_device_password);
         localPortEt     = findViewById(R.id.et_local_adbd_port);
+        cbAutostart     = findViewById(R.id.cb_autostart);
         cbAutoApprove   = findViewById(R.id.cb_auto_approve);
         saveBtn         = findViewById(R.id.btn_save);
         connectBtn      = findViewById(R.id.btn_connect);
@@ -112,6 +120,13 @@ public class MainActivity extends AppCompatActivity {
         disconnectBtn.setOnClickListener(v -> onDisconnect());
         btnBatteryOpt.setOnClickListener(v -> openBatterySettings());
         btnAutostart.setOnClickListener(v -> openAutostartSettings());
+
+        // ВАЖНО: listener вешается после loadSettings(), поэтому
+        // программный setChecked(..) в loadSettings() не триггерит onAutostartToggled.
+        cbAutostart.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (suppressAutostartCallback) return;
+            onAutostartToggled(isChecked);
+        });
     }
 
     // ==================================================================
@@ -124,6 +139,7 @@ public class MainActivity extends AppCompatActivity {
         nameEt.setText(prefs.getDeviceName());
         passEt.setText(prefs.getDevicePassword());
         localPortEt.setText(String.valueOf(prefs.getLocalAdbdPort()));
+        cbAutostart.setChecked(prefs.isAutostart());
         cbAutoApprove.setChecked(prefs.isAutoApprove());
         updateAutoState();
     }
@@ -146,9 +162,84 @@ public class MainActivity extends AppCompatActivity {
         prefs.setDeviceName(name);
         prefs.setDevicePassword(pass);
         prefs.setLocalAdbdPort(localPort);
+        prefs.setAutostart(cbAutostart.isChecked());
         prefs.setAutoApprove(cbAutoApprove.isChecked());
 
         toast(getString(R.string.saved_ok));
+        updateButtonsState();
+        updateAutoState();
+    }
+
+    // ==================================================================
+    // Чекбокс «Автозапуск после перезагрузки»
+    // ==================================================================
+
+    /**
+     * Реакция на переключение чекбокса автозапуска.
+     * <p>
+     * Включение = «мастер-включение»: сохраняем настройки, взводим
+     * {@code autoConnect} и стартуем сервис прямо сейчас (чтобы пользователь
+     * сразу видел, что всё работает, а не ждал перезагрузки).
+     * <p>
+     * Выключение = «мастер-выключение»: сбрасываем {@code autoConnect}
+     * и останавливаем сервис. Флаг {@code autostart = false} гарантирует,
+     * что {@link BootReceiver} больше не поднимет сервис.
+     */
+    private void onAutostartToggled(boolean enabled) {
+        if (!enabled) {
+            // Просто выключаем автозапуск и останавливаем сервис.
+            prefs.setAutostart(false);
+            prefs.setAutoConnect(false);
+            AgentService.requestStop(this);
+            setStatus(AgentService.Status.DISCONNECTED, getString(R.string.status_disconnected));
+            updateAutoState();
+            updateButtonsState();
+            return;
+        }
+
+        // Включаем: сначала валидируем настройки.
+        String host = hostEt.getText().toString().trim();
+        int port    = parseIntOr(portEt.getText().toString(), -1);
+        String name = nameEt.getText().toString().trim();
+        String pass = passEt.getText().toString();
+        int localPort = parseIntOr(localPortEt.getText().toString(), -1);
+
+        String err = AgentPreferences.validate(host, port, name, pass, localPort);
+        if (err != null) {
+            // Откатываем чекбокс без повторного вызова onAutostartToggled.
+            suppressAutostartCallback = true;
+            cbAutostart.setChecked(false);
+            suppressAutostartCallback = false;
+            prefs.setAutostart(false);
+            toast(err);
+            updateAutoState();
+            return;
+        }
+
+        // Сохраняем настройки и взводим мастер-флаг.
+        prefs.setRelayHost(host);
+        prefs.setRelayPort(port);
+        prefs.setDeviceName(name);
+        prefs.setDevicePassword(pass);
+        prefs.setLocalAdbdPort(localPort);
+        prefs.setAutoApprove(cbAutoApprove.isChecked());
+        prefs.setAutostart(true);
+        prefs.setAutoConnect(true);
+
+        // На Android 13+ foreground-сервис требует разрешения на уведомления.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            // Запуск произойдёт после выдачи разрешения — см. onRequestPermissionsResult.
+            requestNotificationsPermissionIfNeeded();
+            updateAutoState();
+            updateButtonsState();
+            return;
+        }
+
+        AgentService.requestStart(this);
+        setStatus(AgentService.Status.CONNECTING, getString(R.string.status_connecting));
+        updateAutoState();
         updateButtonsState();
     }
 
@@ -196,6 +287,7 @@ public class MainActivity extends AppCompatActivity {
         prefs.setDeviceName(name);
         prefs.setDevicePassword(pass);
         prefs.setLocalAdbdPort(localPort);
+        prefs.setAutostart(cbAutostart.isChecked());
         prefs.setAutoApprove(cbAutoApprove.isChecked());
     }
 
@@ -216,7 +308,6 @@ public class MainActivity extends AppCompatActivity {
                 intent.setData(Uri.parse("package:" + getPackageName()));
                 startActivity(intent);
             } catch (Exception e) {
-                // Если производитель заблокировал этот экран, открываем общий список
                 startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
             }
         } else {
@@ -225,20 +316,13 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void openAutostartSettings() {
-        // Массив известных Intent'ов для разных производителей
         Intent[] intents = {
-                // Xiaomi / Redmi / POCO
                 new Intent().setComponent(new ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
-                // Huawei / Honor
                 new Intent().setComponent(new ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")),
-                // Oppo / Realme
                 new Intent().setComponent(new ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
                 new Intent().setComponent(new ComponentName("com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity")),
-                // Vivo
                 new Intent().setComponent(new ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")),
-                // Letv / LeEco (часто на ТВ-приставках)
                 new Intent().setComponent(new ComponentName("com.letv.android.letvsafe", "com.letv.android.letvsafe.AutobootManageActivity")),
-                // Asus
                 new Intent().setComponent(new ComponentName("com.asus.mobilemanager", "com.asus.mobilemanager.autostart.AutoStartActivity"))
         };
 
@@ -254,8 +338,6 @@ public class MainActivity extends AppCompatActivity {
         }
 
         if (!found) {
-            // Если ничего не нашли (например, чистый Android TV), открываем настройки приложения.
-            // Пользователь сможет вручную найти пункт "Автозапуск" или "Разрешения".
             toast("Спец. настройки не найдены. Открываем настройки приложения.");
             Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
             intent.setData(Uri.parse("package:" + getPackageName()));
@@ -307,20 +389,38 @@ public class MainActivity extends AppCompatActivity {
         updateButtonsState();
     }
 
+    /**
+     * Отражает состояние автозапуска и текущего подключения.
+     * Формат: «Автозапуск: включён / выключен · Подключено: да/нет».
+     */
     private void updateAutoState() {
-        if (prefs.isAutoConnect()) {
-            autoStateTv.setText(getString(R.string.status_auto_connect_armed));
-            autoStateTv.setTextColor(ContextCompat.getColor(this, R.color.status_green));
-        } else {
-            autoStateTv.setText(getString(R.string.status_auto_connect_disarmed));
-            autoStateTv.setTextColor(ContextCompat.getColor(this, R.color.status_gray));
-        }
+        boolean autostart    = prefs.isAutostart();
+        boolean autoConnect  = prefs.isAutoConnect();
+
+        String autostartText = autostart
+                ? getString(R.string.status_auto_connect_armed)
+                : getString(R.string.status_auto_connect_disarmed);
+        String connText = autoConnect ? "подключено" : "не подключено";
+
+        autoStateTv.setText(autostartText + " · " + connText);
+        autoStateTv.setTextColor(ContextCompat.getColor(this,
+                autostart ? R.color.status_green : R.color.status_gray));
     }
 
     private void updateButtonsState() {
         boolean auto = prefs.isAutoConnect();
         connectBtn.setEnabled(!auto);
         disconnectBtn.setEnabled(auto);
+
+        // Синхронизируем чекбокс с реальным состоянием prefs — на случай,
+        // если сервис стартовал извне (BootReceiver) или пользователь нажал
+        // Connect/Disconnect, минуя чекбокс.
+        boolean autostart = prefs.isAutostart();
+        if (cbAutostart.isChecked() != autostart) {
+            suppressAutostartCallback = true;
+            cbAutostart.setChecked(autostart);
+            suppressAutostartCallback = false;
+        }
     }
 
     private void showAdbdHelpDialog(String detail) {
@@ -354,9 +454,22 @@ public class MainActivity extends AppCompatActivity {
         if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             if (prefs.isAutoConnect() && prefs.isConfigured()) {
                 AgentService.requestStart(this);
+                updateAutoState();
+                updateButtonsState();
             }
         } else {
             toast(getString(R.string.permission_notifications_denied));
+            // Если разрешение не выдано — сервис не сможет работать как foreground,
+            // поэтому откатываем чекбокс автозапуска и флаг autoConnect.
+            if (prefs.isAutostart()) {
+                suppressAutostartCallback = true;
+                cbAutostart.setChecked(false);
+                suppressAutostartCallback = false;
+                prefs.setAutostart(false);
+                prefs.setAutoConnect(false);
+                updateAutoState();
+                updateButtonsState();
+            }
         }
     }
 
