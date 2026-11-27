@@ -23,6 +23,7 @@ import java.awt.Dimension;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.io.File;
+import java.io.IOException;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -31,15 +32,6 @@ import java.util.concurrent.CompletionException;
 
 /**
  * Главное окно Windows-клиента.
- * <p>
- * Обязанности:
- * <ul>
- *   <li>отображение списка Android-устройств (JTable);</li>
- *   <li>кнопки: Настройки / Обновить / Подключиться / Отключиться;</li>
- *   <li>управление жизненным циклом {@link RelayClient} и {@link LocalAdbBridge};</li>
- *   <li>запуск {@code scrcpy.exe} после успешного подключения;</li>
- *   <li>лог операций в нижней панели.</li>
- * </ul>
  */
 public class MainWindow extends JFrame {
 
@@ -101,7 +93,6 @@ public class MainWindow extends JFrame {
     // ==================================================================
 
     private void buildUi() {
-        // Toolbar
         JToolBar toolbar = new JToolBar();
         toolbar.setFloatable(false);
         toolbar.add(settingsBtn);
@@ -116,13 +107,11 @@ public class MainWindow extends JFrame {
         connectBtn.addActionListener(e -> onConnect());
         disconnectBtn.addActionListener(e -> onDisconnect());
 
-        // Table
         deviceTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         deviceTable.setRowHeight(22);
         deviceTable.getSelectionModel().addListSelectionListener(e -> updateButtons());
         JScrollPane tableScroll = new JScrollPane(deviceTable);
 
-        // Log
         logArea.setEditable(false);
         logArea.setFont(new java.awt.Font("Monospaced", java.awt.Font.PLAIN, 12));
         JScrollPane logScroll = new JScrollPane(logArea);
@@ -132,12 +121,10 @@ public class MainWindow extends JFrame {
         split.setDividerLocation(260);
         split.setResizeWeight(0.7);
 
-        // Status bar
         JPanel statusBar = new JPanel(new BorderLayout());
         statusBar.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
         statusBar.add(statusLabel, BorderLayout.WEST);
 
-        // Root
         getContentPane().setLayout(new BorderLayout());
         getContentPane().add(toolbar, BorderLayout.NORTH);
         getContentPane().add(split, BorderLayout.CENTER);
@@ -235,7 +222,6 @@ public class MainWindow extends JFrame {
         boolean saved = SettingsDialog.openAndSave(this, config);
         if (!saved) return;
 
-        // Порт или адрес могли поменяться — переподключаемся.
         appendLog("Настройки сохранены, переподключение к relay…");
         SwingUtilities.invokeLater(() -> {
             try {
@@ -299,6 +285,18 @@ public class MainWindow extends JFrame {
         }
 
         appendLog("Подключение к «" + target + "» установлено, session=" + session);
+
+        if (bridge == null || !bridge.isRunning()) {
+            try {
+                appendLog("Перезапуск локального ADB-форвардера...");
+                bridge = new LocalAdbBridge(relay, config.getLocalPort(), new BridgeListener());
+                bridge.start();
+            } catch (IOException e) {
+                appendLog("Ошибка перезапуска моста: " + e.getMessage());
+                setStatus("Ошибка перезапуска моста");
+                return;
+            }
+        }
         setStatus("Сессия активна: " + target + " (session=" + session + ")");
         updateButtons();
 
@@ -327,36 +325,25 @@ public class MainWindow extends JFrame {
 
         Thread t = new Thread(() -> {
             try {
-                // 1) Очищаем старые подключения, чтобы ADB не застревал в состоянии offline
                 appendLog("Сброс старых подключений ADB для " + localAddr + "…");
                 runProcess("adb", "disconnect", localAddr);
-
-                // Небольшая пауза, чтобы ADB успел забыть старое соединение
                 Thread.sleep(1000);
 
-                // 2) Подключаемся заново
                 appendLog("Подключение ADB к " + localAddr + "…");
                 int rc = runProcess("adb", "connect", localAddr);
                 if (rc != 0) {
                     appendLog("adb connect завершился с кодом " + rc);
                 }
 
-                // 3) Ждем, пока устройство перейдет в статус "device" (готово к работе)
                 appendLog("Ожидание готовности устройства…");
                 int waitRc = runProcess("adb", "-s", localAddr, "wait-for-device");
                 if (waitRc != 0) {
                     appendLog("ВНИМАНИЕ: Устройство не ответило (offline). Проверьте, выполнен ли 'adb tcpip 5555' на самом Android.");
                 }
 
-                // 4) Запускаем scrcpy
                 String scrcpy = config.getScrcpyPath();
                 File scrcpyFile = new File(scrcpy);
-                String command;
-                if (scrcpyFile.isFile()) {
-                    command = scrcpyFile.getAbsolutePath();
-                } else {
-                    command = scrcpy; // из PATH
-                }
+                String command = scrcpyFile.isFile() ? scrcpyFile.getAbsolutePath() : scrcpy;
 
                 ProcessBuilder pb = new ProcessBuilder(command, "-s", localAddr);
                 pb.inheritIO();
@@ -365,7 +352,6 @@ public class MainWindow extends JFrame {
                 int scrcpyRc = p.waitFor();
                 appendLog("scrcpy завершился с кодом " + scrcpyRc);
 
-                // 5) Аккуратно отключаемся
                 SwingUtilities.invokeLater(() -> {
                     if (relay != null && relay.isConnected()) {
                         relay.requestDisconnect();
@@ -425,7 +411,6 @@ public class MainWindow extends JFrame {
 
         @Override
         public void onDeviceListChanged() {
-            // RelayClient сам перезапросит список — здесь только лог.
             SwingUtilities.invokeLater(() -> appendLog("Список устройств изменился, обновляем…"));
         }
 
@@ -467,8 +452,7 @@ public class MainWindow extends JFrame {
                 new Thread(() -> {
                     try {
                         Thread.sleep(3000);
-                    } catch (InterruptedException ignored) {
-                    }
+                    } catch (InterruptedException ignored) {}
                     SwingUtilities.invokeLater(() -> {
                         if (!isDisplayable()) return;
                         appendLog("Попытка переподключения…");
@@ -492,7 +476,6 @@ public class MainWindow extends JFrame {
 
         @Override
         public void onChannelOpened(int channelNumber) {
-            // Уже логируется через onLog; дублирующие сообщения не нужны.
         }
 
         @Override
@@ -504,6 +487,18 @@ public class MainWindow extends JFrame {
             SwingUtilities.invokeLater(() -> {
                 appendLog("[bridge] FATAL: " + reason);
                 setStatus("Локальный форвардер остановлен: " + reason);
+            });
+        }
+
+        @Override
+        public void onMaxRetriesReached() {
+            SwingUtilities.invokeLater(() -> {
+                appendLog("[bridge] Достигнут лимит ошибок. Принудительное отключение.");
+                setStatus("Сессия разорвана из-за ошибок. Подключитесь вручную.");
+                if (relay != null && relay.isConnected()) {
+                    relay.requestDisconnect();
+                }
+                updateButtons();
             });
         }
     }

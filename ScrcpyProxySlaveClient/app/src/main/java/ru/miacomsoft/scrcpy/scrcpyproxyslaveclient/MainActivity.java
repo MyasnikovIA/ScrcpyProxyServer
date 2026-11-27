@@ -1,10 +1,15 @@
 package ru.miacomsoft.scrcpy.scrcpyproxyslaveclient;
 
 import android.Manifest;
+import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.widget.Button;
 import android.widget.EditText;
@@ -29,7 +34,7 @@ public class MainActivity extends AppCompatActivity {
     // --- UI ---
     private EditText hostEt, portEt, nameEt, passEt, localPortEt;
     private MaterialCheckBox cbAutoApprove;
-    private Button saveBtn, connectBtn, disconnectBtn;
+    private Button saveBtn, connectBtn, disconnectBtn, btnBatteryOpt, btnAutostart;
     private TextView statusTv, autoStateTv;
 
     // --- Данные ---
@@ -95,6 +100,8 @@ public class MainActivity extends AppCompatActivity {
         saveBtn         = findViewById(R.id.btn_save);
         connectBtn      = findViewById(R.id.btn_connect);
         disconnectBtn   = findViewById(R.id.btn_disconnect);
+        btnBatteryOpt   = findViewById(R.id.btn_battery_opt);
+        btnAutostart    = findViewById(R.id.btn_autostart);
         statusTv        = findViewById(R.id.tv_status);
         autoStateTv     = findViewById(R.id.tv_auto_state);
     }
@@ -103,6 +110,8 @@ public class MainActivity extends AppCompatActivity {
         saveBtn.setOnClickListener(v -> onSave());
         connectBtn.setOnClickListener(v -> onConnect());
         disconnectBtn.setOnClickListener(v -> onDisconnect());
+        btnBatteryOpt.setOnClickListener(v -> openBatterySettings());
+        btnAutostart.setOnClickListener(v -> openAutostartSettings());
     }
 
     // ==================================================================
@@ -188,6 +197,70 @@ public class MainActivity extends AppCompatActivity {
         prefs.setDevicePassword(pass);
         prefs.setLocalAdbdPort(localPort);
         prefs.setAutoApprove(cbAutoApprove.isChecked());
+    }
+
+    // ==================================================================
+    // Системные разрешения (Батарея и Автозапуск)
+    // ==================================================================
+
+    private void openBatterySettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                toast("Оптимизация батареи уже отключена");
+                return;
+            }
+            try {
+                Intent intent = new Intent();
+                intent.setAction(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                intent.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+            } catch (Exception e) {
+                // Если производитель заблокировал этот экран, открываем общий список
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            }
+        } else {
+            toast("На этой версии Android оптимизация батареи не требуется");
+        }
+    }
+
+    private void openAutostartSettings() {
+        // Массив известных Intent'ов для разных производителей
+        Intent[] intents = {
+                // Xiaomi / Redmi / POCO
+                new Intent().setComponent(new ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+                // Huawei / Honor
+                new Intent().setComponent(new ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")),
+                // Oppo / Realme
+                new Intent().setComponent(new ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+                new Intent().setComponent(new ComponentName("com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity")),
+                // Vivo
+                new Intent().setComponent(new ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")),
+                // Letv / LeEco (часто на ТВ-приставках)
+                new Intent().setComponent(new ComponentName("com.letv.android.letvsafe", "com.letv.android.letvsafe.AutobootManageActivity")),
+                // Asus
+                new Intent().setComponent(new ComponentName("com.asus.mobilemanager", "com.asus.mobilemanager.autostart.AutoStartActivity"))
+        };
+
+        boolean found = false;
+        for (Intent intent : intents) {
+            try {
+                if (getPackageManager().resolveActivity(intent, 0) != null) {
+                    startActivity(intent);
+                    found = true;
+                    break;
+                }
+            } catch (Exception ignored) {}
+        }
+
+        if (!found) {
+            // Если ничего не нашли (например, чистый Android TV), открываем настройки приложения.
+            // Пользователь сможет вручную найти пункт "Автозапуск" или "Разрешения".
+            toast("Спец. настройки не найдены. Открываем настройки приложения.");
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        }
     }
 
     // ==================================================================

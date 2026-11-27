@@ -8,6 +8,12 @@
     <string name="label_device_password">Пароль устройства</string>
     <string name="label_local_adbd_port">Локальный порт adbd</string>
 
+    <!-- Системные разрешения -->
+    <string name="section_permissions">Системные разрешения для автономной работы</string>
+    <string name="btn_battery_opt">Отключить оптимизацию батареи</string>
+    <string name="btn_autostart">Настройки Автозапуска</string>
+    <string name="hint_permissions">Обязательно настройте эти пункты, чтобы система не убивала сервер в фоне.</string>
+
     <!-- Чекбокс автоодобрения -->
     <string name="cb_auto_approve">Автоматически разрешать подключения</string>
     <string name="cb_auto_approve_hint">Если включено, Windows-клиенты смогут подключаться без всплывающего окна на этом устройстве.</string>
@@ -25,7 +31,7 @@
     <string name="status_auto_connect_armed">Автозапуск включён</string>
     <string name="status_auto_connect_disarmed">Автозапуск выключен</string>
 
-    <!-- Уведомления -->
+    <!-- Уведомления и диалоги -->
     <string name="notif_channel_status_name">Статус агента</string>
     <string name="notif_channel_status_desc">Постоянное уведомление о работе агента</string>
     <string name="notif_channel_requests_name">Запросы на подключение</string>
@@ -34,20 +40,15 @@
     <string name="notif_text_connecting">Подключение к %1$s:%2$d…</string>
     <string name="notif_text_connected">Подключено: %1$s</string>
     <string name="notif_text_disconnected">Отключено</string>
-
-    <!-- Диалог подтверждения -->
     <string name="confirm_title">Запрос на подключение</string>
     <string name="confirm_message">Клиент «%1$s» хочет подключиться к этому устройству. Разрешить?</string>
     <string name="confirm_allow">Разрешить</string>
     <string name="confirm_deny">Отклонить</string>
+    <string name="permission_notifications_denied">Уведомления отключены — Android 13+ не даст сервису быть foreground. Разрешите уведомления в настройках приложения.</string>
+    <string name="saved_ok">Настройки сохранены</string>
 
-    <!-- Диагностика adbd (из предыдущих частей) -->
+    <!-- Диагностика adbd -->
     <string name="diag_adbd_not_listening">adbd не слушает локальный порт %1$d. Выполните по USB один раз: "adb tcpip %1$d"</string>
     <string name="diag_adbd_help_title">adbd не слушает TCP</string>
     <string name="diag_adbd_help_body">ADB-демон на устройстве не принимает TCP-подключения на localhost. Windows-клиент не сможет передать данные scrcpy.\n\nВарианты решения:\n1. По USB один раз: adb tcpip 5555 (слетит после перезагрузки).\n2. С root: setprop persist.adb.tcp.port 5555 — переживёт перезагрузку.\n3. Android 11+: включите Отладку по Wi-Fi вручную после каждой перезагрузки.</string>
-
-    <!-- Прочее -->
-    <string name="permission_notifications_denied">Уведомления отключены — Android 13+ не даст сервису быть foreground. Разрешите уведомления в настройках приложения.</string>
-    <string name="saved_ok">Настройки сохранены</string>
-    <string name="fill_all_fields">Заполните все поля корректно.</string>
 </resources>

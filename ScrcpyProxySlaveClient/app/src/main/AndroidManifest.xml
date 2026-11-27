@@ -6,13 +6,14 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Foreground service (Android 14: обязателен конкретный тип) -->
+    <!-- Foreground service -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- Автозапуск после перезагрузки -->
+    <!-- Автозапуск и энергосбережение -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:allowBackup="true"
@@ -36,13 +37,11 @@
             </intent-filter>
         </activity>
 
-        <!-- Foreground-сервис: держит TCP к relay, проксирует каналы ADB -->
         <service
             android:name=".AgentService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
-        <!-- Автозапуск после перезагрузки / обновления приложения -->
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"
@@ -55,5 +54,4 @@
         </receiver>
 
     </application>
-
 </manifest>

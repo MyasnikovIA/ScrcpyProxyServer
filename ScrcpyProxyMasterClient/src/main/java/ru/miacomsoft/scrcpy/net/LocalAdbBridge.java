@@ -15,9 +15,6 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/**
- * Локальный TCP-форвардер для ADB.
- */
 public class LocalAdbBridge implements AutoCloseable {
 
     public interface Listener {
@@ -25,11 +22,13 @@ public class LocalAdbBridge implements AutoCloseable {
         void onChannelOpened(int channelNumber);
         void onChannelClosed(int channelNumber);
         void onFatalError(String reason);
+        void onMaxRetriesReached();
     }
 
     private static final int RELAY_CONNECT_TIMEOUT_MS = 8_000;
     private static final int CHANNEL_HANDSHAKE_TIMEOUT_MS = 10_000;
     private static final int COPY_BUFFER = 32 * 1024;
+    private static final int MAX_REJECTED_CHANNELS = 10;
 
     private final RelayClient relayClient;
     private final int localPort;
@@ -40,6 +39,9 @@ public class LocalAdbBridge implements AutoCloseable {
     private volatile boolean running;
     private final AtomicInteger channelCounter = new AtomicInteger();
 
+    // Счетчик отклоненных попыток
+    private final AtomicInteger rejectedChannels = new AtomicInteger(0);
+
     public LocalAdbBridge(RelayClient relayClient, int localPort, Listener listener) {
         this.relayClient = relayClient;
         this.localPort = localPort;
@@ -48,6 +50,8 @@ public class LocalAdbBridge implements AutoCloseable {
 
     public void start() throws IOException {
         if (running) return;
+        rejectedChannels.set(0); // Сброс счетчика при старте
+
         ServerSocket ss = new ServerSocket();
         ss.setReuseAddress(true);
         ss.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), localPort), 50);
@@ -99,8 +103,27 @@ public class LocalAdbBridge implements AutoCloseable {
             if (session == null || session.isEmpty()) {
                 log("Канал " + channelNumber + ": нет активной сессии, отклоняем.");
                 closeSilently(local);
+
+                // Проверяем лимит попыток
+                int rejects = rejectedChannels.incrementAndGet();
+                if (rejects >= MAX_REJECTED_CHANNELS) {
+                    log("Превышено количество отклоненных попыток (" + MAX_REJECTED_CHANNELS + "). Остановка моста.");
+                    if (listener != null) listener.onMaxRetriesReached();
+                    close(); // Останавливаем мост
+
+                    // Принудительно отключаем adb, чтобы он перестал спамить
+                    new Thread(() -> {
+                        try {
+                            ProcessBuilder pb = new ProcessBuilder("adb", "disconnect", "127.0.0.1:" + localPort);
+                            pb.start().waitFor();
+                        } catch (Exception ignored) {}
+                    }).start();
+                }
                 return;
             }
+
+            // Успешно получили сессию, сбрасываем счетчик ошибок
+            rejectedChannels.set(0);
 
             relay = new Socket();
             relay.connect(new InetSocketAddress(relayClient.getHost(), relayClient.getPort()),
@@ -116,7 +139,6 @@ public class LocalAdbBridge implements AutoCloseable {
             relay.setSoTimeout(CHANNEL_HANDSHAKE_TIMEOUT_MS);
             String line;
             try {
-                // ВАЖНО: используем readLineRaw, чтобы не буферизировать бинарный трафик ADB
                 line = readLineRaw(relay.getInputStream());
             } catch (SocketTimeoutException ste) {
                 log("Канал " + channelNumber + ": таймаут handshake.");
@@ -184,10 +206,6 @@ public class LocalAdbBridge implements AutoCloseable {
         }
     }
 
-    /**
-     * Читает строку побайтово до \n. Не использует буферизацию,
-     * чтобы не "съесть" первые байты ADB-протокола.
-     */
     private static String readLineRaw(InputStream in) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream(64);
         int b;
@@ -203,6 +221,9 @@ public class LocalAdbBridge implements AutoCloseable {
         try {
             s.close();
         } catch (IOException ignored) {}
+    }
+    public boolean isRunning() {
+        return running;
     }
 
     private void log(String msg) {
