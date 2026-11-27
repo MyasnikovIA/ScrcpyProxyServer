@@ -1,0 +1,9 @@
+<component name="ArtifactManager">
+  <artifact type="jar" name="ScrcpyProxyMasterClient:jar">
+    <output-path>$PROJECT_DIR$/out/artifacts/ScrcpyProxyMasterClient_jar</output-path>
+    <root id="archive" name="ScrcpyProxyMasterClient.jar">
+      <element id="module-output" name="ScrcpyProxyMasterClient" />
+      <element id="extracted-dir" path="$MAVEN_REPOSITORY$/org/json/json/20230227/json-20230227.jar" path-in-jar="/" />
+    </root>
+  </artifact>
+</component>
