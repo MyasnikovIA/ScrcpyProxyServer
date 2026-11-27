@@ -3,7 +3,6 @@ package ru.miacomsoft.scrcpy.gui;
 import ru.miacomsoft.scrcpy.util.Config;
 
 import javax.swing.BorderFactory;
-import javax.swing.BoxLayout;
 import javax.swing.JButton;
 import javax.swing.JDialog;
 import javax.swing.JFileChooser;
@@ -14,7 +13,6 @@ import javax.swing.JPasswordField;
 import javax.swing.JSpinner;
 import javax.swing.JTextField;
 import javax.swing.SpinnerNumberModel;
-import javax.swing.SwingUtilities;
 import java.awt.BorderLayout;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
@@ -26,7 +24,6 @@ import java.io.File;
 
 /**
  * Модальное окно настроек Windows-клиента.
- * После {@link #showDialog()} возвращает true, если пользователь сохранил изменения.
  */
 public class SettingsDialog extends JDialog {
 
@@ -38,6 +35,7 @@ public class SettingsDialog extends JDialog {
     private final JPasswordField clientPasswordField = new JPasswordField(24);
     private final JSpinner localPortSpinner = new JSpinner(new SpinnerNumberModel(5038, 1024, 65535, 1));
     private final JTextField scrcpyPathField = new JTextField(24);
+    private final JTextField scrcpyArgsField = new JTextField(24);
 
     private boolean saved = false;
 
@@ -51,7 +49,6 @@ public class SettingsDialog extends JDialog {
         setLocationRelativeTo(owner);
     }
 
-    /** Показывает диалог и возвращает true, если пользователь сохранил. */
     public boolean showDialog() {
         setVisible(true);
         return saved;
@@ -89,6 +86,10 @@ public class SettingsDialog extends JDialog {
         c.gridx = 0; c.gridy = row; c.weightx = 0; form.add(scrcpyLabel, c);
         c.gridx = 1; c.weightx = 1; form.add(scrcpyRow, c);
 
+        // Дополнительные аргументы scrcpy
+        row++;
+        addRow(form, c, row, "Доп. аргументы scrcpy:", scrcpyArgsField);
+
         // Кнопки
         JButton okBtn = new JButton("Сохранить");
         JButton cancelBtn = new JButton("Отмена");
@@ -99,13 +100,12 @@ public class SettingsDialog extends JDialog {
         buttons.add(okBtn);
         buttons.add(cancelBtn);
 
-        JPanel root = new JPanel();
-        root.setLayout(new BoxLayout(root, BoxLayout.Y_AXIS));
-        root.add(form);
+        JPanel root = new JPanel(new BorderLayout());
+        root.add(form, BorderLayout.CENTER);
         JPanel bottom = new JPanel(new BorderLayout());
         bottom.setBorder(BorderFactory.createEmptyBorder(0, 12, 12, 12));
         bottom.add(buttons, BorderLayout.EAST);
-        root.add(bottom);
+        root.add(bottom, BorderLayout.SOUTH);
 
         setContentPane(root);
         getRootPane().setDefaultButton(okBtn);
@@ -129,6 +129,7 @@ public class SettingsDialog extends JDialog {
         clientPasswordField.setText(config.getClientPassword());
         localPortSpinner.setValue(config.getLocalPort());
         scrcpyPathField.setText(config.getScrcpyPath());
+        scrcpyArgsField.setText(config.getScrcpyArgs());
     }
 
     private void onSave() {
@@ -138,6 +139,7 @@ public class SettingsDialog extends JDialog {
         String pass = new String(clientPasswordField.getPassword());
         int localPort = ((Number) localPortSpinner.getValue()).intValue();
         String scrcpy = scrcpyPathField.getText().trim();
+        String scrcpyArgs = scrcpyArgsField.getText().trim();
 
         if (host.isEmpty()) {
             warn("Укажите адрес relay-сервера.");
@@ -161,6 +163,7 @@ public class SettingsDialog extends JDialog {
         config.setClientPassword(pass);
         config.setLocalPort(localPort);
         config.setScrcpyPath(scrcpy);
+        config.setScrcpyArgs(scrcpyArgs);
         config.save();
 
         saved = true;

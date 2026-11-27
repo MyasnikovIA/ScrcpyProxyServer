@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletionException;
 
@@ -286,6 +287,7 @@ public class MainWindow extends JFrame {
 
         appendLog("Подключение к «" + target + "» установлено, session=" + session);
 
+        // ВАЖНО: Проверяем, жив ли мост. Если он упал после 10 ошибок — перезапускаем.
         if (bridge == null || !bridge.isRunning()) {
             try {
                 appendLog("Перезапуск локального ADB-форвардера...");
@@ -297,6 +299,7 @@ public class MainWindow extends JFrame {
                 return;
             }
         }
+
         setStatus("Сессия активна: " + target + " (session=" + session + ")");
         updateButtons();
 
@@ -325,33 +328,50 @@ public class MainWindow extends JFrame {
 
         Thread t = new Thread(() -> {
             try {
+                // 1) Сброс старых подключений ADB
                 appendLog("Сброс старых подключений ADB для " + localAddr + "…");
                 runProcess("adb", "disconnect", localAddr);
                 Thread.sleep(1000);
 
+                // 2) Подключение
                 appendLog("Подключение ADB к " + localAddr + "…");
                 int rc = runProcess("adb", "connect", localAddr);
                 if (rc != 0) {
                     appendLog("adb connect завершился с кодом " + rc);
                 }
 
+                // 3) Ожидание готовности
                 appendLog("Ожидание готовности устройства…");
                 int waitRc = runProcess("adb", "-s", localAddr, "wait-for-device");
                 if (waitRc != 0) {
                     appendLog("ВНИМАНИЕ: Устройство не ответило (offline). Проверьте, выполнен ли 'adb tcpip 5555' на самом Android.");
                 }
 
+                // 4) Формирование команды запуска scrcpy
                 String scrcpy = config.getScrcpyPath();
                 File scrcpyFile = new File(scrcpy);
                 String command = scrcpyFile.isFile() ? scrcpyFile.getAbsolutePath() : scrcpy;
 
-                ProcessBuilder pb = new ProcessBuilder(command, "-s", localAddr);
+                List<String> cmd = new ArrayList<>();
+                cmd.add(command);
+                cmd.add("-s");
+                cmd.add(localAddr);
+
+                // Добавляем пользовательские аргументы (например: --keyboard=uhid)
+                String extraArgs = config.getScrcpyArgs();
+                if (extraArgs != null && !extraArgs.trim().isEmpty()) {
+                    String[] parts = extraArgs.trim().split("\\s+");
+                    Collections.addAll(cmd, parts);
+                }
+
+                ProcessBuilder pb = new ProcessBuilder(cmd);
                 pb.inheritIO();
                 Process p = pb.start();
-                appendLog("scrcpy запущен: " + command + " -s " + localAddr);
+                appendLog("scrcpy запущен: " + String.join(" ", cmd));
                 int scrcpyRc = p.waitFor();
                 appendLog("scrcpy завершился с кодом " + scrcpyRc);
 
+                // 5) Завершение сессии
                 SwingUtilities.invokeLater(() -> {
                     if (relay != null && relay.isConnected()) {
                         relay.requestDisconnect();

@@ -21,6 +21,8 @@ public final class Config {
     private static final Path CONFIG_FILE = BASE_DIR.resolve("config.json");
     private static final Path PASSWORDS_FILE = BASE_DIR.resolve("passwords.json");
 
+    private String scrcpyArgs = "";
+
     // ---------- общие настройки ----------
     private String relayHost = "";
     private int relayPort = 7000;
@@ -51,6 +53,7 @@ public final class Config {
                 cfg.clientPassword = o.optString("clientPassword", "");
                 cfg.localPort = o.optInt("localPort", 5038);
                 cfg.scrcpyPath = o.optString("scrcpyPath", "scrcpy");
+                cfg.scrcpyArgs = o.optString("scrcpyArgs", "");
             } catch (Exception ignored) {
             }
         }
@@ -77,6 +80,7 @@ public final class Config {
             o.put("clientPassword", clientPassword);
             o.put("localPort", localPort);
             o.put("scrcpyPath", scrcpyPath);
+            o.put("scrcpyArgs", scrcpyArgs);
             Files.writeString(CONFIG_FILE, o.toString(2), StandardCharsets.UTF_8);
         } catch (Exception ignored) {
         }
@@ -125,6 +129,8 @@ public final class Config {
         }
         saveDevicePasswords();
     }
+    public String getScrcpyArgs() { return scrcpyArgs; }
+    public void setScrcpyArgs(String v) { scrcpyArgs = v; }
 
     public boolean isConfigured() {
         return !relayHost.isBlank() && relayPort > 0
