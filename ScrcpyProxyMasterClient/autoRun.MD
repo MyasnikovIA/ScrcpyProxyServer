@@ -55,6 +55,28 @@ sudo systemctl enable scrcpy-relay.service
 sudo systemctl start scrcpy-relay.service
 ```
 
+**Шаг 4.1. Остановка, перезапуск и удаление службы**
+Выполните нужные команды:
+```bash
+# Остановить службу
+sudo systemctl stop scrcpy-relay.service
+
+# Перезапустить службу
+sudo systemctl restart scrcpy-relay.service
+
+# Отключить автозапуск при загрузке
+sudo systemctl disable scrcpy-relay.service
+
+# Удалить файл службы
+sudo rm /etc/systemd/system/scrcpy-relay.service
+
+# Перезагрузить конфигурацию systemd после удаления
+sudo systemctl daemon-reload
+
+# При необходимости сбросить состояние службы
+sudo systemctl reset-failed scrcpy-relay.service
+```
+
 **Шаг 5. Проверьте работу**
 ```bash
 sudo systemctl status scrcpy-relay.service
