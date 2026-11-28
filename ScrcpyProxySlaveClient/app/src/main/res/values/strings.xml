@@ -7,11 +7,20 @@
     <string name="label_device_name">Имя устройства</string>
     <string name="label_device_password">Пароль устройства</string>
     <string name="label_local_adbd_port">Локальный порт adbd</string>
+    <string name="helper_local_adbd_port">Обычно 5555 (adb tcpip 5555)</string>
 
     <!-- Системные разрешения -->
     <string name="section_permissions">Системные разрешения для автономной работы</string>
     <string name="btn_battery_opt">Отключить оптимизацию батареи</string>
     <string name="btn_autostart">Настройки Автозапуска</string>
+    <string name="btn_test_network">Проверить сеть до relay</string>
+    <string name="diag_network_title">Диагностика сети</string>
+
+    <!-- ★ НОВОЕ: включение ADB по TCP -->
+    <string name="btn_enable_adb_tcp">Включить ADB TCP (порт 5555)</string>
+    <string name="diag_adb_tcpip_title">ADB TCP</string>
+    <string name="diag_adb_tcpip_no_root">Root-права не найдены.\n\nAndroid не позволяет приложению самостоятельно открыть порт 5555 без прав суперпользователя (Root).\n\nКак обойти:\n1. Нажмите «Отладка по Wi-Fi» в настройках.\n2. Посмотрите «IP-адрес и порт» (например, 35265).\n3. Введите этот порт (35265) в поле «Локальный порт adbd» в этом приложении.\n4. Сохраните и подключитесь.</string>
+
     <string name="hint_permissions">Обязательно настройте эти пункты, чтобы система не убивала сервер в фоне.</string>
 
     <!-- Автозапуск после перезагрузки -->
@@ -51,7 +60,7 @@
     <string name="permission_notifications_denied">Уведомления отключены — Android 13+ не даст сервису быть foreground. Разрешите уведомления в настройках приложения.</string>
     <string name="saved_ok">Настройки сохранены</string>
 
-    <!-- Диагностика adbd -->
+    <!-- Диагностика adbd. -->
     <string name="diag_adbd_not_listening">adbd не слушает локальный порт %1$d. Выполните по USB один раз: "adb tcpip %1$d"</string>
     <string name="diag_adbd_help_title">adbd не слушает TCP</string>
     <string name="diag_adbd_help_body">ADB-демон на устройстве не принимает TCP-подключения на localhost. Windows-клиент не сможет передать данные scrcpy.\n\nВарианты решения:\n1. По USB один раз: adb tcpip 5555 (слетит после перезагрузки).\n2. С root: setprop persist.adb.tcp.port 5555 — переживёт перезагрузку.\n3. Android 11+: включите Отладку по Wi-Fi вручную после каждой перезагрузки.</string>

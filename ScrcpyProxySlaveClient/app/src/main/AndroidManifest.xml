@@ -6,7 +6,31 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Foreground service -->
+    <!--
+        CHANGE_NETWORK_STATE — обязательное "страхующее" разрешение для FGS-типа
+        connectedDevice на Android 14+ (API 34).
+
+        Начиная с Android 14, для foregroundServiceType="connectedDevice"
+        система требует ОДНОВРЕМЕННО:
+          (1) FOREGROUND_SERVICE_CONNECTED_DEVICE (ниже, объявлено), И
+          (2) хотя бы одно из разрешений "connected device":
+              BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT, BLUETOOTH_SCAN,
+              CHANGE_NETWORK_STATE, CHANGE_WIFI_STATE, CHANGE_WIFI_MULTICAST_STATE,
+              NFC, TRANSMIT_IR, UWB_RANGING, либо выданный доступ к USB.
+
+        Наш агент общается с relay по обычному TCP — самый честный и дешёвый
+        вариант: CHANGE_NETWORK_STATE (normal, install-time, без рантайм-запроса).
+        Без него startForeground(...) на Android 14+ бросает SecurityException
+        и валит весь процесс ещё до того, как сервис успевает подключиться
+        к relay. На Android 7..13 этого разрешения не требовалось — поэтому
+        там всё работало и без него.
+    -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+
+    <!-- Foreground service.
+         foregroundServiceType объявлен как connectedDevice: этого достаточно,
+         чтобы startForeground(id, n) без явного типа работал и в Android 13,
+         и в Android 14+, и в будущих версиях — платформа берёт тип из манифеста. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -25,7 +49,15 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.ScrcpyProxySlaveClient"
         android:usesCleartextTraffic="true"
-        tools:targetApi="31">
+        tools:targetApi="34">
+
+        <!--
+            usesCleartextTraffic=true оставлен осознанно:
+            relay общается по обычному TCP (JSON-lines) и raw ADB-каналу,
+            а не по HTTP. Android флаг не влияет на произвольный TCP,
+            но его сохранение страхует от случайной блокировки при
+            добавлении HTTP-диагностики/health-check в будущем.
+        -->
 
         <activity
             android:name=".MainActivity"
@@ -42,13 +74,23 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!--
+            Автозапуск после перезагрузки / обновления приложения.
+
+            LOCKED_BOOT_COMPLETED убран намеренно: без
+            android:directBootAware="true" система его всё равно не доставит,
+            а включение directBootAware потребовало бы читать SharedPreferences
+            из device-protected storage (изменение AgentPreferences),
+            что выходит за рамки текущей задачи. BOOT_COMPLETED и
+            MY_PACKAGE_REPLACED покрывают штатный сценарий автозапуска
+            и работают одинаково на Android 13 и Android 17.
+        -->
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>

@@ -44,7 +44,7 @@
                     android:layout_height="wrap_content"
                     android:inputType="textUri"
                     android:maxLines="1"
-                    tools:text="192.168.15.32" />
+                    tools:text="www.smwrap.ru" />
             </com.google.android.material.textfield.TextInputLayout>
 
             <com.google.android.material.textfield.TextInputLayout
@@ -77,7 +77,7 @@
                     android:layout_height="wrap_content"
                     android:inputType="text"
                     android:maxLines="1"
-                    tools:text="AndroidTest2" />
+                    tools:text="XiaomiPlanshet" />
             </com.google.android.material.textfield.TextInputLayout>
 
             <com.google.android.material.textfield.TextInputLayout
@@ -86,7 +86,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:hint="@string/label_device_password"
-                app:passwordToggleEnabled="true"
+                app:endIconMode="password_toggle"
                 style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox">
                 <com.google.android.material.textfield.TextInputEditText
                     android:id="@+id/et_device_password"
@@ -102,7 +102,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:hint="@string/label_local_adbd_port"
-                app:helperText="Обычно 5555 (adb tcpip 5555)"
+                app:helperText="@string/helper_local_adbd_port"
                 style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox">
                 <com.google.android.material.textfield.TextInputEditText
                     android:id="@+id/et_local_adbd_port"
@@ -170,6 +170,23 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:text="@string/btn_autostart"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_test_network"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="@string/btn_test_network"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton" />
+
+            <!-- ★ НОВОЕ: включение ADB по TCP -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_enable_adb_tcp"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="@string/btn_enable_adb_tcp"
                 style="@style/Widget.MaterialComponents.Button.OutlinedButton" />
 
             <TextView

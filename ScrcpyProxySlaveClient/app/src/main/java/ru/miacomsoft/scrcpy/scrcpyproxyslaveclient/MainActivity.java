@@ -5,6 +5,9 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -24,8 +27,33 @@ import androidx.core.content.ContextCompat;
 
 import com.google.android.material.checkbox.MaterialCheckBox;
 
+import java.io.IOException;
+import java.net.ConnectException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NoRouteToHostException;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
 /**
  * Единственная Activity агента.
+ * <p>
+ * Отвечает за:
+ * <ul>
+ *   <li>ввод и сохранение настроек подключения к relay;</li>
+ *   <li>старт/остановку {@link AgentService};</li>
+ *   <li>запрос POST_NOTIFICATIONS (Android 13+);</li>
+ *   <li>показ диалога подтверждения {@code conn_request};</li>
+ *   <li>открытие системных настроек «Автозапуск» и «Оптимизация батареи»;</li>
+ *   <li>диагностика сети до relay (кнопка «Проверить сеть»);</li>
+ *   <li><b>попытка включить ADB TCP</b> через Root (кнопка «Включить ADB TCP»).</li>
+ * </ul>
  */
 public class MainActivity extends AppCompatActivity {
 
@@ -34,25 +62,28 @@ public class MainActivity extends AppCompatActivity {
     // --- UI ---
     private EditText hostEt, portEt, nameEt, passEt, localPortEt;
     private MaterialCheckBox cbAutostart, cbAutoApprove;
-    private Button saveBtn, connectBtn, disconnectBtn, btnBatteryOpt, btnAutostart;
+    private Button saveBtn, connectBtn, disconnectBtn, btnBatteryOpt, btnAutostart, btnTestNetwork, btnEnableAdbTcp;
     private TextView statusTv, autoStateTv;
 
     // --- Данные ---
     private AgentPreferences prefs;
 
-    /**
-     * Защита от рекурсии: когда мы программно откатываем чекбокс автозапуска
-     * в false из {@link #onAutostartToggled(boolean)}, его listener снова
-     * вызовется — флаг блокирует повторную обработку.
-     */
     private boolean suppressAutostartCallback = false;
+    private boolean pendingStartAfterPermission = false;
 
-    // --- Подписка на статус ---
     private final AgentService.StatusListener statusListener = this::onAgentStatus;
 
-    // --- Отложенный диалог подтверждения ---
-    private String pendingSession;
-    private String pendingFrom;
+    private static final class PendingSession {
+        final String session;
+        final String from;
+        PendingSession(String s, String f) {
+            this.session = s;
+            this.from    = f;
+        }
+    }
+    private final Deque<PendingSession> pendingSessions = new ArrayDeque<>();
+    private AlertDialog currentConfirmDialog;
+    private AlertDialog currentAdbdDialog;
 
     // ==================================================================
     // Lifecycle
@@ -66,17 +97,25 @@ public class MainActivity extends AppCompatActivity {
         prefs = AgentPreferences.of(this);
 
         bindViews();
-        loadSettings();      // здесь ставим setChecked — listener ещё не висит
-        bindActions();       // здесь вешаем listener — безопасно
+        loadSettings();
+        bindActions();
+    }
+
+    @Override
+    protected void onPostResume() {
+        super.onPostResume();
         handleIntentExtras(getIntent());
-        requestNotificationsPermissionIfNeeded();
+        maybeShowNextConfirmDialog();
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleIntentExtras(intent);
+        if (!isFinishing() && !isDestroyed() && hasWindowFocus()) {
+            handleIntentExtras(intent);
+            maybeShowNextConfirmDialog();
+        }
     }
 
     @Override
@@ -91,6 +130,21 @@ public class MainActivity extends AppCompatActivity {
     protected void onPause() {
         AgentService.setStatusListener(null);
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (currentConfirmDialog != null && currentConfirmDialog.isShowing()) {
+            currentConfirmDialog.dismiss();
+        }
+        currentConfirmDialog = null;
+
+        if (currentAdbdDialog != null && currentAdbdDialog.isShowing()) {
+            currentAdbdDialog.dismiss();
+        }
+        currentAdbdDialog = null;
+
+        super.onDestroy();
     }
 
     // ==================================================================
@@ -110,6 +164,8 @@ public class MainActivity extends AppCompatActivity {
         disconnectBtn   = findViewById(R.id.btn_disconnect);
         btnBatteryOpt   = findViewById(R.id.btn_battery_opt);
         btnAutostart    = findViewById(R.id.btn_autostart);
+        btnTestNetwork  = findViewById(R.id.btn_test_network);
+        btnEnableAdbTcp = findViewById(R.id.btn_enable_adb_tcp);
         statusTv        = findViewById(R.id.tv_status);
         autoStateTv     = findViewById(R.id.tv_auto_state);
     }
@@ -120,9 +176,9 @@ public class MainActivity extends AppCompatActivity {
         disconnectBtn.setOnClickListener(v -> onDisconnect());
         btnBatteryOpt.setOnClickListener(v -> openBatterySettings());
         btnAutostart.setOnClickListener(v -> openAutostartSettings());
+        btnTestNetwork.setOnClickListener(v -> onTestNetwork());
+        btnEnableAdbTcp.setOnClickListener(v -> onEnableAdbTcp());
 
-        // ВАЖНО: listener вешается после loadSettings(), поэтому
-        // программный setChecked(..) в loadSettings() не триггерит onAutostartToggled.
         cbAutostart.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (suppressAutostartCallback) return;
             onAutostartToggled(isChecked);
@@ -174,20 +230,8 @@ public class MainActivity extends AppCompatActivity {
     // Чекбокс «Автозапуск после перезагрузки»
     // ==================================================================
 
-    /**
-     * Реакция на переключение чекбокса автозапуска.
-     * <p>
-     * Включение = «мастер-включение»: сохраняем настройки, взводим
-     * {@code autoConnect} и стартуем сервис прямо сейчас (чтобы пользователь
-     * сразу видел, что всё работает, а не ждал перезагрузки).
-     * <p>
-     * Выключение = «мастер-выключение»: сбрасываем {@code autoConnect}
-     * и останавливаем сервис. Флаг {@code autostart = false} гарантирует,
-     * что {@link BootReceiver} больше не поднимет сервис.
-     */
     private void onAutostartToggled(boolean enabled) {
         if (!enabled) {
-            // Просто выключаем автозапуск и останавливаем сервис.
             prefs.setAutostart(false);
             prefs.setAutoConnect(false);
             AgentService.requestStop(this);
@@ -197,7 +241,6 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        // Включаем: сначала валидируем настройки.
         String host = hostEt.getText().toString().trim();
         int port    = parseIntOr(portEt.getText().toString(), -1);
         String name = nameEt.getText().toString().trim();
@@ -206,7 +249,6 @@ public class MainActivity extends AppCompatActivity {
 
         String err = AgentPreferences.validate(host, port, name, pass, localPort);
         if (err != null) {
-            // Откатываем чекбокс без повторного вызова onAutostartToggled.
             suppressAutostartCallback = true;
             cbAutostart.setChecked(false);
             suppressAutostartCallback = false;
@@ -216,7 +258,6 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        // Сохраняем настройки и взводим мастер-флаг.
         prefs.setRelayHost(host);
         prefs.setRelayPort(port);
         prefs.setDeviceName(name);
@@ -226,11 +267,8 @@ public class MainActivity extends AppCompatActivity {
         prefs.setAutostart(true);
         prefs.setAutoConnect(true);
 
-        // На Android 13+ foreground-сервис требует разрешения на уведомления.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-            // Запуск произойдёт после выдачи разрешения — см. onRequestPermissionsResult.
+        if (needsNotificationPermission()) {
+            pendingStartAfterPermission = true;
             requestNotificationsPermissionIfNeeded();
             updateAutoState();
             updateButtonsState();
@@ -251,12 +289,10 @@ public class MainActivity extends AppCompatActivity {
         onSaveIfValid();
         if (!prefs.isConfigured()) return;
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED) {
-                requestNotificationsPermissionIfNeeded();
-                return;
-            }
+        if (needsNotificationPermission()) {
+            pendingStartAfterPermission = true;
+            requestNotificationsPermissionIfNeeded();
+            return;
         }
 
         prefs.setAutoConnect(true);
@@ -267,6 +303,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void onDisconnect() {
+        pendingStartAfterPermission = false;
         prefs.setAutoConnect(false);
         AgentService.requestStop(this);
         setStatus(AgentService.Status.DISCONNECTED, getString(R.string.status_disconnected));
@@ -289,6 +326,202 @@ public class MainActivity extends AppCompatActivity {
         prefs.setLocalAdbdPort(localPort);
         prefs.setAutostart(cbAutostart.isChecked());
         prefs.setAutoApprove(cbAutoApprove.isChecked());
+    }
+
+    // ==================================================================
+    // ★ НОВОЕ: Включение ADB TCP
+    // ==================================================================
+
+    private void onEnableAdbTcp() {
+        btnEnableAdbTcp.setEnabled(false);
+        btnEnableAdbTcp.setText("Запрос Root...");
+
+        new Thread(() -> {
+            boolean isRooted = false;
+            try {
+                // Проверяем наличие root
+                Process p = Runtime.getRuntime().exec("su -c id");
+                if (p.waitFor(3, TimeUnit.SECONDS) && p.exitValue() == 0) {
+                    isRooted = true;
+                }
+            } catch (Exception ignored) {}
+
+            if (!isRooted) {
+                runOnUiThread(() -> {
+                    btnEnableAdbTcp.setEnabled(true);
+                    btnEnableAdbTcp.setText(R.string.btn_enable_adb_tcp);
+                    showNoRootDialog();
+                });
+                return;
+            }
+
+            // Root есть, выполняем setprop и перезапускаем adbd
+            try {
+                Process p = Runtime.getRuntime().exec(
+                        "su -c \"setprop service.adb.tcp.port 5555; stop adbd; start adbd\"");
+                p.waitFor(10, TimeUnit.SECONDS);
+
+                // Ждём, пока adbd поднимется
+                Thread.sleep(2000);
+
+                // Проверяем, слушает ли порт
+                try (Socket s = new Socket()) {
+                    s.connect(new InetSocketAddress("127.0.0.1", 5555), 3000);
+                    runOnUiThread(() -> {
+                        btnEnableAdbTcp.setEnabled(true);
+                        btnEnableAdbTcp.setText(R.string.btn_enable_adb_tcp);
+                        localPortEt.setText("5555");
+                        prefs.setLocalAdbdPort(5555);
+                        toast("ADB TCP успешно включен на порту 5555!");
+                    });
+                }
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    btnEnableAdbTcp.setEnabled(true);
+                    btnEnableAdbTcp.setText(R.string.btn_enable_adb_tcp);
+                    toast("Ошибка перезапуска adbd: " + e.getMessage());
+                });
+            }
+        }).start();
+    }
+
+    private void showNoRootDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.diag_adb_tcpip_title)
+                .setMessage(R.string.diag_adb_tcpip_no_root)
+                .setPositiveButton("Настройки разработчика", (d, w) -> {
+                    startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    // ==================================================================
+    // ★ Диагностика сети до relay
+    // ==================================================================
+
+    private void onTestNetwork() {
+        onSaveIfValid();
+        String host = prefs.getRelayHost();
+        int port    = prefs.getRelayPort();
+        if (host.isEmpty() || port <= 0) {
+            toast("Сначала заполните host и port");
+            return;
+        }
+
+        btnTestNetwork.setEnabled(false);
+        btnTestNetwork.setText("Проверка…");
+
+        new Thread(() -> {
+            String report = runNetworkDiagnostics(host, port);
+            runOnUiThread(() -> {
+                btnTestNetwork.setEnabled(true);
+                btnTestNetwork.setText(R.string.btn_test_network);
+                showDiagnosticsDialog(report);
+            });
+        }, "net-diag").start();
+    }
+
+    private String runNetworkDiagnostics(String host, int port) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Host: ").append(host).append(":").append(port).append("\n\n");
+
+        InetAddress[] addresses;
+        try {
+            addresses = InetAddress.getAllByName(host);
+            sb.append("Резолв: OK\n");
+            for (InetAddress a : addresses) {
+                sb.append("  • ").append(a.getHostAddress())
+                        .append(" (").append(a instanceof java.net.Inet6Address ? "IPv6" : "IPv4")
+                        .append(")\n");
+            }
+        } catch (UnknownHostException e) {
+            sb.append("Резолв: FAILED — ").append(e.getMessage()).append("\n");
+            return sb.toString();
+        }
+        sb.append("\n");
+
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        List<Network> networks = new ArrayList<>();
+        List<String> netNames = new ArrayList<>();
+        if (cm != null) {
+            try {
+                for (Network net : cm.getAllNetworks()) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps == null) continue;
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
+                    networks.add(net);
+                    StringBuilder n = new StringBuilder();
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) n.append("WIFI");
+                    else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) n.append("CELL");
+                    else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) n.append("ETH");
+                    else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) n.append("VPN");
+                    else n.append("OTHER");
+                    netNames.add(n.toString());
+                }
+            } catch (RuntimeException ignored) {}
+        }
+
+        if (networks.isEmpty()) {
+            sb.append("Сети с INTERNET: нет\n");
+        } else {
+            sb.append("Сети с INTERNET:\n");
+            for (String n : netNames) sb.append("  • ").append(n).append("\n");
+        }
+        sb.append("\n");
+
+        final int timeoutMs = 3000;
+        boolean anyOk = false;
+        List<Network> networksToTry = networks.isEmpty() ? List.of((Network) null) : networks;
+
+        sb.append("TCP-connect (timeout ").append(timeoutMs).append(" мс):\n");
+        for (int ni = 0; ni < networksToTry.size(); ni++) {
+            Network net = networksToTry.get(ni);
+            String netName = networks.isEmpty() ? "(default)" : netNames.get(ni);
+            for (InetAddress addr : addresses) {
+                String line = "  • " + netName + " → " + addr.getHostAddress() + ": ";
+                Socket sock = new Socket();
+                long t0 = System.currentTimeMillis();
+                try {
+                    if (net != null) net.bindSocket(sock);
+                    sock.connect(new InetSocketAddress(addr, port), timeoutMs);
+                    long dt = System.currentTimeMillis() - t0;
+                    line += "OK (" + dt + " мс)";
+                    anyOk = true;
+                } catch (SocketTimeoutException e) {
+                    line += "TIMEOUT";
+                } catch (ConnectException e) {
+                    line += "REFUSED";
+                } catch (NoRouteToHostException e) {
+                    line += "NO ROUTE";
+                } catch (IOException e) {
+                    line += "IO " + e.getClass().getSimpleName();
+                } catch (RuntimeException e) {
+                    line += "RUNTIME " + e.getClass().getSimpleName();
+                } finally {
+                    try { sock.close(); } catch (IOException ignored) {}
+                }
+                sb.append(line).append("\n");
+            }
+        }
+
+        sb.append("\nИтог: ");
+        if (anyOk) {
+            sb.append("OK — хотя бы одна сеть достучалась до relay.");
+        } else if (!networks.isEmpty()) {
+            sb.append("FAILED — ни одна сеть не достучалась.");
+        } else {
+            sb.append("FAILED — нет ни одной сети с INTERNET.");
+        }
+        return sb.toString();
+    }
+
+    private void showDiagnosticsDialog(String report) {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.diag_network_title)
+                .setMessage(report)
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
     }
 
     // ==================================================================
@@ -389,10 +622,6 @@ public class MainActivity extends AppCompatActivity {
         updateButtonsState();
     }
 
-    /**
-     * Отражает состояние автозапуска и текущего подключения.
-     * Формат: «Автозапуск: включён / выключен · Подключено: да/нет».
-     */
     private void updateAutoState() {
         boolean autostart    = prefs.isAutostart();
         boolean autoConnect  = prefs.isAutoConnect();
@@ -412,9 +641,6 @@ public class MainActivity extends AppCompatActivity {
         connectBtn.setEnabled(!auto);
         disconnectBtn.setEnabled(auto);
 
-        // Синхронизируем чекбокс с реальным состоянием prefs — на случай,
-        // если сервис стартовал извне (BootReceiver) или пользователь нажал
-        // Connect/Disconnect, минуя чекбокс.
         boolean autostart = prefs.isAutostart();
         if (cbAutostart.isChecked() != autostart) {
             suppressAutostartCallback = true;
@@ -424,10 +650,14 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showAdbdHelpDialog(String detail) {
-        new AlertDialog.Builder(this)
+        if (currentAdbdDialog != null && currentAdbdDialog.isShowing()) {
+            return;
+        }
+        currentAdbdDialog = new AlertDialog.Builder(this)
                 .setTitle(R.string.diag_adbd_help_title)
                 .setMessage(getString(R.string.diag_adbd_help_body) + "\n\nДетали: " + detail)
                 .setPositiveButton(android.R.string.ok, null)
+                .setOnDismissListener(d -> currentAdbdDialog = null)
                 .show();
     }
 
@@ -435,11 +665,14 @@ public class MainActivity extends AppCompatActivity {
     // Разрешение POST_NOTIFICATIONS
     // ==================================================================
 
-    private void requestNotificationsPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                == PackageManager.PERMISSION_GRANTED) return;
+    private boolean needsNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false;
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED;
+    }
 
+    private void requestNotificationsPermissionIfNeeded() {
+        if (!needsNotificationPermission()) return;
         ActivityCompat.requestPermissions(this,
                 new String[]{Manifest.permission.POST_NOTIFICATIONS},
                 REQ_POST_NOTIFICATIONS);
@@ -451,16 +684,25 @@ public class MainActivity extends AppCompatActivity {
                                            @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode != REQ_POST_NOTIFICATIONS) return;
+
         if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            if (pendingStartAfterPermission) {
+                pendingStartAfterPermission = false;
+                prefs.setAutoConnect(true);
+                AgentService.requestStart(this);
+                setStatus(AgentService.Status.CONNECTING, getString(R.string.status_connecting));
+                updateAutoState();
+                updateButtonsState();
+                return;
+            }
             if (prefs.isAutoConnect() && prefs.isConfigured()) {
                 AgentService.requestStart(this);
                 updateAutoState();
                 updateButtonsState();
             }
         } else {
+            pendingStartAfterPermission = false;
             toast(getString(R.string.permission_notifications_denied));
-            // Если разрешение не выдано — сервис не сможет работать как foreground,
-            // поэтому откатываем чекбокс автозапуска и флаг autoConnect.
             if (prefs.isAutostart()) {
                 suppressAutostartCallback = true;
                 cbAutostart.setChecked(false);
@@ -484,26 +726,33 @@ public class MainActivity extends AppCompatActivity {
         intent.removeExtra("pending_session");
         intent.removeExtra("pending_from");
         if (TextUtils.isEmpty(session)) return;
-        this.pendingSession = session;
-        this.pendingFrom = from == null ? "" : from;
-        showConfirmDialog();
+
+        pendingSessions.addLast(new PendingSession(session, from == null ? "" : from));
     }
 
-    private void showConfirmDialog() {
-        if (TextUtils.isEmpty(pendingSession)) return;
-        final String session = pendingSession;
-        final String from = pendingFrom;
-        new AlertDialog.Builder(this)
+    private void maybeShowNextConfirmDialog() {
+        if (currentConfirmDialog != null && currentConfirmDialog.isShowing()) {
+            return;
+        }
+        PendingSession next = pendingSessions.pollFirst();
+        if (next == null) return;
+        showConfirmDialog(next);
+    }
+
+    private void showConfirmDialog(final PendingSession ps) {
+        currentConfirmDialog = new AlertDialog.Builder(this)
                 .setTitle(R.string.confirm_title)
-                .setMessage(getString(R.string.confirm_message, from))
+                .setMessage(getString(R.string.confirm_message, ps.from))
                 .setCancelable(true)
                 .setPositiveButton(R.string.confirm_allow, (d, w) ->
-                        sendConnAck(session, from, true))
+                        sendConnAck(ps.session, ps.from, true))
                 .setNegativeButton(R.string.confirm_deny, (d, w) ->
-                        sendConnAck(session, from, false))
+                        sendConnAck(ps.session, ps.from, false))
+                .setOnDismissListener(d -> {
+                    currentConfirmDialog = null;
+                    maybeShowNextConfirmDialog();
+                })
                 .show();
-        pendingSession = null;
-        pendingFrom = null;
     }
 
     private void sendConnAck(String session, String from, boolean allow) {
