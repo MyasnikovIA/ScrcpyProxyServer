@@ -11,6 +11,7 @@ import android.util.Log;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.InputStream;
@@ -65,11 +66,15 @@ public class AgentService extends Service {
 
     private volatile Socket controlSocket;
     private volatile BufferedWriter controlOut;
-    private volatile java.io.BufferedReader controlIn; // Только для control-соединения
+    private volatile BufferedReader controlIn;
     private final Object controlWriteLock = new Object();
 
     private final Map<String, Set<Socket>> sessionChannels = new ConcurrentHashMap<>();
     private final Map<String, String> pendingRequests = new ConcurrentHashMap<>();
+
+    /** Установлен, если регистрация отклонена по постоянной причине — блокирует ретраи. */
+    private volatile boolean registrationBlocked = false;
+    private volatile String registrationErrorReason = null;
 
     // ------------------------------------------------------------------
     // Жизненный цикл
@@ -89,28 +94,60 @@ public class AgentService extends Service {
 
         if (ACTION_START.equals(action)) {
             prefs.setAutoConnect(true);
+            registrationBlocked = false;
+            registrationErrorReason = null;
+            // startForeground уже вызван в onCreate, но на случай рестарта —
+            // гарантируем foreground-состояние перед фоновой работой.
+            AgentNotifier.startForegroundConnecting(this, prefs.getRelayHost(), prefs.getRelayPort());
             startWork();
             return START_STICKY;
         }
+
         if (ACTION_STOP.equals(action)) {
+            // Контракт startForegroundService(): сервис обязан вызвать startForeground() до stopSelf().
+            // Если сервис запущен впервые через этот action (startForegroundService), onCreate
+            // уже вызвал startForegroundDisconnected — этого достаточно. Дополнительно
+            // гарантируем, что состояние foreground установлено, чтобы не поймать
+            // RemoteServiceException на API 26+.
             prefs.setAutoConnect(false);
-            stopWork("user_stop");
-            stopForegroundCompat();
+            if (running) {
+                stopWork("user_stop");
+                stopForegroundCompat();
+            } else {
+                // Сервис стартовал ради action, работы нет — быстро выходим,
+                // не забывая сохранить корректное foreground-состояние.
+                AgentNotifier.startForegroundDisconnected(this);
+                stopForegroundCompat();
+            }
             stopSelf();
             return START_NOT_STICKY;
         }
+
         if (AgentNotifier.ACTION_CONN_ACK.equals(action)) {
             String session = intent.getStringExtra(AgentNotifier.EXTRA_SESSION);
             boolean allow = intent.getBooleanExtra(AgentNotifier.EXTRA_ALLOW, false);
             String from = intent.getStringExtra(AgentNotifier.EXTRA_FROM);
-            handleConnAck(session, allow, from);
-            return START_STICKY;
+
+            if (running && controlOut != null) {
+                handleConnAck(session, allow, from);
+                return START_STICKY;
+            }
+
+            // Сервис не работает — отвечать некуда. Удовлетворяем контракт
+            // foreground-сервиса, отменяем уведомление и выходим.
+            AgentNotifier.startForegroundDisconnected(this);
+            if (session != null) AgentNotifier.cancelConnRequest(this, session);
+            stopForegroundCompat();
+            stopSelf(startId);
+            return START_NOT_STICKY;
         }
 
         if (prefs.isAutoConnect() && prefs.isConfigured()) {
+            AgentNotifier.startForegroundConnecting(this, prefs.getRelayHost(), prefs.getRelayPort());
             startWork();
             return START_STICKY;
         }
+        AgentNotifier.startForegroundDisconnected(this);
         stopForegroundCompat();
         stopSelf();
         return START_NOT_STICKY;
@@ -136,6 +173,10 @@ public class AgentService extends Service {
         if (running) return;
         if (!prefs.isConfigured()) {
             notifyStatus(Status.ERROR, "Настройки не заполнены");
+            return;
+        }
+        if (registrationBlocked) {
+            notifyStatus(Status.ERROR, "Регистрация отклонена: " + registrationErrorReason);
             return;
         }
         running = true;
@@ -177,15 +218,34 @@ public class AgentService extends Service {
     private void connectionLoop() {
         int attempt = 0;
         while (running) {
+            boolean registerRejected = false;
             try {
-                doConnectAndRead();
+                registerRejected = doConnectAndRead();
                 attempt = 0;
             } catch (IOException e) {
                 Log.w(TAG, "connection error: " + e.getMessage());
+            } catch (RuntimeException e) {
+                // Одна ошибка обработки не должна убивать worker.
+                Log.e(TAG, "connection loop failure", e);
             } finally {
                 closeControlOnly();
+                // При обрыве control-соединения старые data-каналы и pending-запросы
+                // больше не актуальны — чистим, чтобы не копить сокеты и уведомления.
+                closeAllSessionChannels();
+                pendingRequests.clear();
+                AgentNotifier.cancelAllRequests(this);
             }
+
             if (!running) break;
+            if (registerRejected) {
+                // Постоянная ошибка регистрации: нет смысла переподключаться.
+                registrationBlocked = true;
+                running = false;
+                AgentNotifier.startForegroundDisconnected(this);
+                notifyStatus(Status.ERROR,
+                        "Регистрация отклонена: " + registrationErrorReason);
+                return;
+            }
 
             int delay = Math.min(30, 5 * (1 << Math.min(attempt, 3)));
             attempt++;
@@ -200,49 +260,89 @@ public class AgentService extends Service {
         }
         if (!running) {
             AgentNotifier.startForegroundDisconnected(this);
-            notifyStatus(Status.DISCONNECTED, null);
+            // Не затираем ERROR, если он уже выставлен (например, регистрация отклонена).
+            if (!registrationBlocked) {
+                notifyStatus(Status.DISCONNECTED, null);
+            }
         }
     }
 
-    private void doConnectAndRead() throws IOException {
+    /**
+     * Открывает control-соединение, регистрируется и читает сообщения.
+     *
+     * @return {@code true}, если регистрация отклонена по постоянной причине
+     *         (не нужно ретраить); {@code false} — обычный конец/обрыв.
+     */
+    private boolean doConnectAndRead() throws IOException {
         Socket s = new Socket();
-        s.connect(new InetSocketAddress(prefs.getRelayHost(), prefs.getRelayPort()), 8000);
-        s.setTcpNoDelay(true);
-        s.setKeepAlive(true);
-        this.controlSocket = s;
-        this.controlOut = new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8));
-        this.controlIn = new java.io.BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+        try {
+            s.connect(new InetSocketAddress(prefs.getRelayHost(), prefs.getRelayPort()), 8000);
+            s.setTcpNoDelay(true);
+            s.setKeepAlive(true);
 
-        sendControl(AgentProtocol.registerAndroid(prefs.getDeviceName(), prefs.getDevicePassword()));
+            BufferedWriter out = new BufferedWriter(
+                    new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8));
+            BufferedReader in = new BufferedReader(
+                    new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
 
-        String line;
-        while (running && (line = controlIn.readLine()) != null) {
-            JSONObject m = AgentProtocol.parse(line);
-            if (m == null) continue;
-            String t = AgentProtocol.type(m);
-            if (AgentProtocol.T_REGISTER_OK.equals(t)) {
-                AgentNotifier.startForegroundConnected(this, prefs.getRelayHost() + ":" + prefs.getRelayPort());
-                notifyStatus(Status.CONNECTED, prefs.getRelayHost() + ":" + prefs.getRelayPort());
-                Log.i(TAG, "registered as '" + prefs.getDeviceName() + "'");
-                break;
-            }
-            if (AgentProtocol.T_REGISTER_ERR.equals(t)) {
-                String reason = AgentProtocol.optString(m, "reason", "unknown");
-                notifyStatus(Status.ERROR, "register_err: " + reason);
-                throw new IOException("register_err: " + reason);
-            }
-        }
-        if (!running) return;
-        if (controlIn == null) throw new IOException("control closed");
+            this.controlSocket = s;
+            this.controlOut = out;
+            this.controlIn = in;
 
-        while (running && (line = controlIn.readLine()) != null) {
-            JSONObject m = AgentProtocol.parse(line);
-            if (m == null) continue;
-            try {
-                handleControlMessage(m);
-            } catch (RuntimeException e) {
-                Log.e(TAG, "handleControlMessage failed: " + e, e);
+            sendControl(AgentProtocol.registerAndroid(prefs.getDeviceName(), prefs.getDevicePassword()));
+
+            String line;
+            while (running && (line = in.readLine()) != null) {
+                JSONObject m = AgentProtocol.parse(line);
+                if (m == null) continue;
+                String t = AgentProtocol.type(m);
+                if (AgentProtocol.T_REGISTER_OK.equals(t)) {
+                    AgentNotifier.startForegroundConnected(this,
+                            prefs.getRelayHost() + ":" + prefs.getRelayPort());
+                    notifyStatus(Status.CONNECTED,
+                            prefs.getRelayHost() + ":" + prefs.getRelayPort());
+                    Log.i(TAG, "registered as '" + prefs.getDeviceName() + "'");
+                    break;
+                }
+                if (AgentProtocol.T_REGISTER_ERR.equals(t)) {
+                    String reason = AgentProtocol.optString(m, "reason", "unknown");
+                    registrationErrorReason = reason;
+                    notifyStatus(Status.ERROR, "register_err: " + reason);
+                    // Постоянные причины: неверный пароль, слабый пароль, отказ регистрации.
+                    // Повторные попытки бессмысленны — нужно вмешательство пользователя.
+                    boolean permanent =
+                            "wrong_password".equals(reason)
+                                    || "weak_password".equals(reason)
+                                    || "register_failed".equals(reason)
+                                    || "empty_name_or_pass".equals(reason)
+                                    || "duplicate_registration".equals(reason)
+                                    || "unknown_register_type".equals(reason);
+                    if (permanent) {
+                        closeControlOnly();
+                        return true;
+                    }
+                    throw new IOException("register_err: " + reason);
+                }
             }
+            if (!running) return false;
+            if (this.controlIn == null) throw new IOException("control closed");
+
+            // Важно: читаем через локальную переменную `in`, а не через поле controlIn.
+            // stopWork() может занулить поле из другого потока — это приводило к NPE.
+            while (running && (line = in.readLine()) != null) {
+                JSONObject m = AgentProtocol.parse(line);
+                if (m == null) continue;
+                try {
+                    handleControlMessage(m);
+                } catch (RuntimeException e) {
+                    Log.e(TAG, "handleControlMessage failed: " + e, e);
+                }
+            }
+            return false;
+        } finally {
+            // Сокет закроем в closeControlOnly() из connectionLoop.finally,
+            // но если сюда пришли раньше (например, register_err permanent) —
+            // он уже закрыт closeControlOnly() явно.
         }
     }
 
@@ -315,12 +415,10 @@ public class AgentService extends Service {
             relayData.setTcpNoDelay(true);
             relayData.setKeepAlive(true);
 
-            // Отправляем open_channel
             String msg = AgentProtocol.openChannel(session, channel).toString() + "\n";
             relayData.getOutputStream().write(msg.getBytes(StandardCharsets.UTF_8));
             relayData.getOutputStream().flush();
 
-            // Ждем channel_ok (читаем побайтово!)
             relayData.setSoTimeout(10_000);
             String line = readLineRaw(relayData.getInputStream());
             relayData.setSoTimeout(0);
@@ -333,7 +431,6 @@ public class AgentService extends Service {
                 return;
             }
 
-            // Подключаемся к локальному adbd
             adbd = new Socket("127.0.0.1", prefs.getLocalAdbdPort());
             adbd.setTcpNoDelay(true);
             adbd.setKeepAlive(true);
@@ -375,7 +472,10 @@ public class AgentService extends Service {
 
     private void copy(Socket from, Socket to) {
         byte[] buf = new byte[32 * 1024];
-        try (InputStream in = from.getInputStream()) {
+        try {
+            // InputStream не закрываем (закрытие входного потока сокета закрывает
+            // весь сокет и ломает half-close). После EOF — только shutdownOutput().
+            InputStream in = from.getInputStream();
             OutputStream out = to.getOutputStream();
             int n;
             while ((n = in.read(buf)) != -1) {
@@ -420,13 +520,17 @@ public class AgentService extends Service {
 
     private void closeAllSockets() {
         closeControlOnly();
+        closeAllSessionChannels();
+        pendingRequests.clear();
+    }
+
+    private void closeAllSessionChannels() {
         for (Map.Entry<String, Set<Socket>> e : sessionChannels.entrySet()) {
             for (Socket s : e.getValue()) {
                 closeSilently(s);
             }
         }
         sessionChannels.clear();
-        pendingRequests.clear();
     }
 
     private void closeSessionChannels(String session) {

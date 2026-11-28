@@ -194,12 +194,12 @@ public final class AgentNotifier {
 
     /** Убирает все уведомления о запросах — на случай, если сессий много. */
     public static void cancelAllRequests(Context ctx) {
-        NotificationManagerCompat.from(ctx).cancelAll();
+        NotificationManagerCompat nm = NotificationManagerCompat.from(ctx);
+        // Отменяем только диапазон request-уведомлений, чтобы не гасить статус.
+        for (int i = 0; i < 1000; i++) {
+            nm.cancel(NOTIF_ID_REQUEST_BASE + i);
+        }
     }
-
-    // ==================================================================
-    // Внутренние утилиты
-    // ==================================================================
 
     private static PendingIntent buildAckPendingIntent(Context ctx,
                                                        String session,

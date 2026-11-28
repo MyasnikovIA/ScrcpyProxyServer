@@ -3,6 +3,7 @@ package ru.miacomsoft.scrcpy.server;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Логическая сессия Windows ↔ Android.
@@ -13,6 +14,10 @@ import java.util.concurrent.atomic.AtomicLong;
  *   ACTIVE           — Android подтвердил, сессия работает; открываются каналы
  *   CLOSED           — сессия закрыта (disconnect, обрыв, ошибка)
  * </pre>
+ * <p>
+ * Переходы состояния выполняются атомарно через CAS/getAndSet — это защищает
+ * от гонок «connect timeout vs conn_request_ack» и «disconnect vs закрытие
+ * по ошибке»: сессию закроет ровно один поток, и уведомления уйдут один раз.
  */
 public final class Session {
 
@@ -28,7 +33,7 @@ public final class Session {
     private final long createdAt = System.currentTimeMillis();
     private final AtomicLong lastActivity = new AtomicLong(createdAt);
 
-    private volatile State state = State.PENDING_CONFIRM;
+    private final AtomicReference<State> state = new AtomicReference<>(State.PENDING_CONFIRM);
 
     /** Открытые каналы: channelNumber -> ChannelSlot. */
     private final Map<Integer, ChannelSlot> channels = new ConcurrentHashMap<>();
@@ -64,15 +69,44 @@ public final class Session {
     }
 
     public State state() {
-        return state;
-    }
-
-    public void setState(State s) {
-        this.state = s;
+        return state.get();
     }
 
     public boolean isClosed() {
-        return state == State.CLOSED;
+        return state.get() == State.CLOSED;
+    }
+
+    /**
+     * Атомарно переводит в CLOSED. Возвращает <b>предыдущее</b> состояние.
+     * Если сессия уже была закрыта — вернёт CLOSED (идемпотентно).
+     * Вызывающий по возвращённому значению понимает, нужно ли рассылать уведомления.
+     */
+    public State getAndSetClosed() {
+        return state.getAndSet(State.CLOSED);
+    }
+
+    /**
+     * Атомарный переход PENDING_CONFIRM → ACTIVE.
+     * Возвращает true, если переход состоялся (сессия ещё была в PENDING_CONFIRM).
+     */
+    public boolean markActive() {
+        return state.compareAndSet(State.PENDING_CONFIRM, State.ACTIVE);
+    }
+
+    /**
+     * Атомарный переход PENDING_CONFIRM → CLOSED.
+     * Возвращает true, если переход состоялся (сессия ещё была в PENDING_CONFIRM).
+     */
+    public boolean markClosedFromPending() {
+        return state.compareAndSet(State.PENDING_CONFIRM, State.CLOSED);
+    }
+
+    /**
+     * Атомарный переход ACTIVE → CLOSED. Используется, если нужно отличить
+     * «была активна» от «была pending» без побочных эффектов.
+     */
+    public boolean markClosedFromActive() {
+        return state.compareAndSet(State.ACTIVE, State.CLOSED);
     }
 
     // -------- каналы --------
@@ -95,6 +129,6 @@ public final class Session {
 
     @Override
     public String toString() {
-        return "Session[" + id + ", " + android.name() + "<->" + windows.name() + ", " + state + "]";
+        return "Session[" + id + ", " + android.name() + "<->" + windows.name() + ", " + state.get() + "]";
     }
 }

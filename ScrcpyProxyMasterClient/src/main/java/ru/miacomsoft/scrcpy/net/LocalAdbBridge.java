@@ -13,8 +13,17 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * Локальный TCP-форвардер для ADB.
+ * <p>
+ * Слушает 127.0.0.1:localPort, на каждое входящее соединение от ADB открывает
+ * data-канал до relay ({@code open_channel}) и прозрачно перекачивает данные
+ * в обе стороны. Два потока на туннель, half-close поддержан.
+ */
 public class LocalAdbBridge implements AutoCloseable {
 
     public interface Listener {
@@ -39,7 +48,10 @@ public class LocalAdbBridge implements AutoCloseable {
     private volatile boolean running;
     private final AtomicInteger channelCounter = new AtomicInteger();
 
-    // Счетчик отклоненных попыток
+    /** Активные туннели: нужно, чтобы close() мог их разбудить. */
+    private final Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
+
+    /** Счётчик отклонённых попыток (нет сессии). */
     private final AtomicInteger rejectedChannels = new AtomicInteger(0);
 
     public LocalAdbBridge(RelayClient relayClient, int localPort, Listener listener) {
@@ -50,7 +62,7 @@ public class LocalAdbBridge implements AutoCloseable {
 
     public void start() throws IOException {
         if (running) return;
-        rejectedChannels.set(0); // Сброс счетчика при старте
+        rejectedChannels.set(0);
 
         ServerSocket ss = new ServerSocket();
         ss.setReuseAddress(true);
@@ -71,7 +83,15 @@ public class LocalAdbBridge implements AutoCloseable {
         running = false;
         try {
             if (serverSocket != null) serverSocket.close();
-        } catch (IOException ignored) {}
+        } catch (IOException ignored) {
+        }
+        // Разбудим все живые туннели, чтобы handleIncoming.join() не висел
+        // до TCP-таймаута.
+        for (Socket s : activeSockets) {
+            closeSilently(s);
+        }
+        activeSockets.clear();
+
         Thread t = acceptThread;
         if (t != null) t.interrupt();
     }
@@ -104,26 +124,25 @@ public class LocalAdbBridge implements AutoCloseable {
                 log("Канал " + channelNumber + ": нет активной сессии, отклоняем.");
                 closeSilently(local);
 
-                // Проверяем лимит попыток
                 int rejects = rejectedChannels.incrementAndGet();
                 if (rejects >= MAX_REJECTED_CHANNELS) {
-                    log("Превышено количество отклоненных попыток (" + MAX_REJECTED_CHANNELS + "). Остановка моста.");
+                    log("Превышено количество отклоненных попыток ("
+                            + MAX_REJECTED_CHANNELS + "). Остановка моста.");
                     if (listener != null) listener.onMaxRetriesReached();
-                    close(); // Останавливаем мост
+                    close();
 
-                    // Принудительно отключаем adb, чтобы он перестал спамить
+                    // Принудительно отключаем adb, чтобы он перестал спамить.
                     new Thread(() -> {
                         try {
-                            ProcessBuilder pb = new ProcessBuilder("adb", "disconnect", "127.0.0.1:" + localPort);
+                            ProcessBuilder pb = new ProcessBuilder(
+                                    "adb", "disconnect", "127.0.0.1:" + localPort);
                             pb.start().waitFor();
-                        } catch (Exception ignored) {}
-                    }).start();
+                        } catch (Exception ignored) {
+                        }
+                    }, "adb-bridge-force-disconnect").start();
                 }
                 return;
             }
-
-            // Успешно получили сессию, сбрасываем счетчик ошибок
-            rejectedChannels.set(0);
 
             relay = new Socket();
             relay.connect(new InetSocketAddress(relayClient.getHost(), relayClient.getPort()),
@@ -160,12 +179,17 @@ public class LocalAdbBridge implements AutoCloseable {
                 return;
             }
 
+            // Канал действительно открыт — только теперь сбрасываем счётчик отказов.
+            rejectedChannels.set(0);
+
             if (listener != null) listener.onChannelOpened(channelNumber);
             log("Канал " + channelNumber + " открыт (session=" + session + ").");
 
             // ---- pipe в две стороны ----
             Socket fRelay = relay;
             Socket fLocal = local;
+            activeSockets.add(fRelay);
+            activeSockets.add(fLocal);
 
             Thread t1 = new Thread(() -> copy(fLocal, fRelay), "adb->relay#" + channelNumber);
             Thread t2 = new Thread(() -> copy(fRelay, fLocal), "relay->adb#" + channelNumber);
@@ -174,14 +198,19 @@ public class LocalAdbBridge implements AutoCloseable {
             t1.start();
             t2.start();
 
-            t1.join();
-            t2.join();
-
+            try {
+                t1.join();
+                t2.join();
+            } catch (InterruptedException ie) {
+                // Прерывание от close(): дальше finally закроет сокеты,
+                // флаг прерывания восстанавливаем, чтобы вызывающий увидел.
+                Thread.currentThread().interrupt();
+            }
         } catch (IOException e) {
             log("Канал " + channelNumber + ": " + e.getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         } finally {
+            if (relay != null) activeSockets.remove(relay);
+            activeSockets.remove(local);
             closeSilently(local);
             closeSilently(relay);
             if (listener != null) listener.onChannelClosed(channelNumber);
@@ -189,12 +218,22 @@ public class LocalAdbBridge implements AutoCloseable {
         }
     }
 
+    /**
+     * Копирует данные из {@code from} в {@code to} до EOF и делает
+     * {@code shutdownOutput()} на приёмнике.
+     * <p>
+     * ВАЖНО: {@code InputStream} не оборачиваем в try-with-resources и не закрываем —
+     * закрытие входного потока сокета закрывает весь сокет (контракт Java),
+     * что ломает half-close и может оборвать встречное направление.
+     */
     private void copy(Socket from, Socket to) {
         byte[] buf = new byte[COPY_BUFFER];
-        try (InputStream in = from.getInputStream()) {
+        try {
+            InputStream in = from.getInputStream();
             OutputStream out = to.getOutputStream();
             int n;
-            while ((n = in.read(buf)) > 0) {
+            while ((n = in.read(buf)) != -1) {
+                if (n == 0) continue;
                 out.write(buf, 0, n);
                 out.flush();
             }
@@ -202,7 +241,8 @@ public class LocalAdbBridge implements AutoCloseable {
         } finally {
             try {
                 to.shutdownOutput();
-            } catch (IOException ignored) {}
+            } catch (IOException ignored) {
+            }
         }
     }
 
@@ -216,12 +256,14 @@ public class LocalAdbBridge implements AutoCloseable {
         return buf.size() == 0 ? null : buf.toString(StandardCharsets.UTF_8);
     }
 
-    private void closeSilently(Socket s) {
+    private static void closeSilently(Socket s) {
         if (s == null) return;
         try {
             s.close();
-        } catch (IOException ignored) {}
+        } catch (IOException ignored) {
+        }
     }
+
     public boolean isRunning() {
         return running;
     }

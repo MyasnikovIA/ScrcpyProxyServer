@@ -12,7 +12,9 @@ import java.io.OutputStreamWriter;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -35,7 +37,18 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class RelayClient implements AutoCloseable {
 
-    /** Слушатель событий для GUI. Все колбэки вызываются из фонового потока чтения. */
+    /**
+     * Слушатель событий для GUI.
+     * <p>
+     * Различайте два вида «конца»:
+     * <ul>
+     *   <li>{@link #onSessionEnded(String)} — сервер прислал {@code disconnected}:
+     *       сессия закрыта, но relay-соединение живо. Реконнект не нужен;</li>
+     *   <li>{@link #onConnectionLost(String)} — локальный {@code IOException} или
+     *       ошибка отправки: связь с relay потеряна, нужно переподключаться.</li>
+     * </ul>
+     * Все колбэки вызываются из фонового потока чтения.
+     */
     public interface Listener {
         void onRegistered();
         void onRegisterError(String reason);
@@ -44,7 +57,10 @@ public class RelayClient implements AutoCloseable {
         void onConnectPending();
         void onConnectOk(String session);
         void onConnectError(String reason);
-        void onDisconnectedFromServer(String reason);
+        /** Сессия завершена на сервере. Relay-соединение при этом остаётся живым. */
+        void onSessionEnded(String reason);
+        /** Потеряна связь с relay (сокет закрыт, send упал). */
+        void onConnectionLost(String reason);
     }
 
     /** Запись о Android-устройстве в списке сервера. */
@@ -83,8 +99,19 @@ public class RelayClient implements AutoCloseable {
     private final Object sendLock = new Object();
 
     private final CompletableFuture<Void> registerFuture = new CompletableFuture<>();
-    private final AtomicReference<CompletableFuture<List<DeviceInfo>>> devicesFuture = new AtomicReference<>();
-    private final AtomicReference<CompletableFuture<String>> connectFuture = new AtomicReference<>();
+
+    /**
+     * Очереди ожидающих запросов. Протокол не возвращает requestId, поэтому
+     * запросы одного типа сериализуются FIFO: следующий {@code list} уйдёт
+     * только после ответа на предыдущий. Это надёжнее, чем один AtomicReference,
+     * который терял future при перекрытии.
+     */
+    private final Object devicesLock = new Object();
+    private final Deque<CompletableFuture<List<DeviceInfo>>> devicesQueue = new ArrayDeque<>();
+
+    private final Object connectLock = new Object();
+    private final Deque<CompletableFuture<String>> connectQueue = new ArrayDeque<>();
+
     private final AtomicReference<String> currentSession = new AtomicReference<>();
 
     public RelayClient(String host, int port, String clientName, String clientPassword, Listener listener) {
@@ -118,17 +145,25 @@ public class RelayClient implements AutoCloseable {
         try {
             registerFuture.get(REGISTER_TIMEOUT_SEC, TimeUnit.SECONDS);
         } catch (Exception e) {
-            closeQuietly();
+            closeQuietly("Регистрация не удалась: " + e.getMessage());
             throw new IOException("Регистрация не удалась: " + e.getMessage(), e);
         }
     }
 
     @Override
     public void close() {
-        closeQuietly();
+        closeQuietly("Закрытие по запросу клиента");
     }
 
-    private void closeQuietly() {
+    private void closeQuietly(String reason) {
+        if (!running) {
+            // Всё равно приберём сокет, если он есть.
+            try {
+                if (socket != null) socket.close();
+            } catch (IOException ignored) {
+            }
+            return;
+        }
         running = false;
         try {
             if (socket != null) socket.close();
@@ -136,18 +171,31 @@ public class RelayClient implements AutoCloseable {
         }
         Thread t = readerThread;
         if (t != null) t.interrupt();
+
+        // Завершаем все ожидающие Future, чтобы UI не висел до orTimeout(60s).
+        completeAllFutures(new IOException(reason == null ? "closed" : reason));
     }
 
     // ------------------------------------------------------------------
     // Запросы к серверу
     // ------------------------------------------------------------------
 
-    /** Запрос списка устройств. Ответ придёт либо в Future, либо в {@code listener.onDevices}. */
+    /**
+     * Запрос списка устройств. Если в полёте уже есть такой запрос — новый
+     * встанет в очередь и уйдёт после ответа на предыдущий. Future всегда
+     * завершится: либо ответом, либо ошибкой, либо таймаутом.
+     */
     public CompletableFuture<List<DeviceInfo>> requestDevices() {
         CompletableFuture<List<DeviceInfo>> f = new CompletableFuture<>();
-        devicesFuture.set(f);
-        send(MessageUtil.list());
         f.orTimeout(REQUEST_TIMEOUT_SEC, TimeUnit.SECONDS);
+
+        synchronized (devicesLock) {
+            devicesQueue.addLast(f);
+            if (devicesQueue.size() == 1) {
+                // первый в очереди — отправляем сразу
+                send(MessageUtil.list());
+            }
+        }
         return f;
     }
 
@@ -159,9 +207,14 @@ public class RelayClient implements AutoCloseable {
      */
     public CompletableFuture<String> requestConnect(String target, String pass) {
         CompletableFuture<String> f = new CompletableFuture<>();
-        connectFuture.set(f);
-        send(MessageUtil.connect(target, pass));
         f.orTimeout(REQUEST_TIMEOUT_SEC, TimeUnit.SECONDS);
+
+        synchronized (connectLock) {
+            connectQueue.addLast(f);
+            if (connectQueue.size() == 1) {
+                send(MessageUtil.connect(target, pass));
+            }
+        }
         return f;
     }
 
@@ -207,7 +260,9 @@ public class RelayClient implements AutoCloseable {
                 w.write('\n');
                 w.flush();
             } catch (IOException e) {
-                scheduleDisconnect("Ошибка отправки: " + e.getMessage());
+                // Раньше сокет оставался открытым и reader висел на readLine().
+                // Теперь закрываем и уведомляем listener через closeQuietly.
+                closeQuietly("Ошибка отправки: " + e.getMessage());
             }
         }
     }
@@ -234,7 +289,8 @@ public class RelayClient implements AutoCloseable {
         } catch (IOException ignored) {
             // штатное закрытие сокета
         } finally {
-            scheduleDisconnect(running ? "Соединение с сервером закрыто" : null);
+            boolean wasRunning = running;
+            closeQuietly(wasRunning ? "Соединение с сервером закрыто" : null);
         }
     }
 
@@ -252,17 +308,25 @@ public class RelayClient implements AutoCloseable {
             }
             case MessageUtil.T_DEVICES -> {
                 List<DeviceInfo> list = parseDevices(o);
-                CompletableFuture<List<DeviceInfo>> f = devicesFuture.getAndSet(null);
-                if (f != null) f.complete(list);
+
+                // Завершаем голову очереди и, если есть следующий, отправляем list.
+                CompletableFuture<List<DeviceInfo>> next;
+                synchronized (devicesLock) {
+                    CompletableFuture<List<DeviceInfo>> f = devicesQueue.pollFirst();
+                    if (f != null) f.complete(list);
+                    next = devicesQueue.peekFirst();
+                }
+                if (next != null) {
+                    send(MessageUtil.list());
+                }
+
                 if (listener != null) listener.onDevices(list);
             }
             case MessageUtil.T_DEVICE_LIST_CHANGED -> {
                 if (listener != null) listener.onDeviceListChanged();
-                // Автоматически обновляем список — это дешёвый запрос.
-                try {
-                    requestDevices().exceptionally(ex -> null);
-                } catch (RuntimeException ignored) {
-                }
+                // Авто-запрос devices не нужен: сервер присылает актуальный devices
+                // после любого изменения состава (register_ok / register / remove).
+                // Дублирующий list ломал очередь requestDevices.
             }
             case MessageUtil.T_CONNECT_PENDING -> {
                 if (listener != null) listener.onConnectPending();
@@ -270,20 +334,55 @@ public class RelayClient implements AutoCloseable {
             case MessageUtil.T_CONNECT_OK -> {
                 String session = MessageUtil.optString(o, "session", "");
                 currentSession.set(session);
-                CompletableFuture<String> f = connectFuture.getAndSet(null);
-                if (f != null) f.complete(session);
+
+                CompletableFuture<String> next;
+                synchronized (connectLock) {
+                    CompletableFuture<String> f = connectQueue.pollFirst();
+                    if (f != null) f.complete(session);
+                    next = connectQueue.peekFirst();
+                }
+                // Для оставшихся в очереди connect нужен новый target/pass —
+                // повторно отправить нельзя. Поэтому завершаем их ошибкой.
+                // На практике такого не бывает: UI модальный и не даёт
+                // запустить второй connect параллельно.
+                if (next != null) {
+                    synchronized (connectLock) {
+                        CompletableFuture<String> f;
+                        while ((f = connectQueue.pollFirst()) != null) {
+                            f.completeExceptionally(new IOException("another connect is already established"));
+                        }
+                    }
+                }
+
                 if (listener != null) listener.onConnectOk(session);
             }
             case MessageUtil.T_CONNECT_ERR -> {
                 String reason = MessageUtil.optString(o, "reason", "unknown");
-                CompletableFuture<String> f = connectFuture.getAndSet(null);
-                if (f != null) f.completeExceptionally(new IOException(reason));
+
+                CompletableFuture<String> next;
+                synchronized (connectLock) {
+                    CompletableFuture<String> f = connectQueue.pollFirst();
+                    if (f != null) f.completeExceptionally(new IOException(reason));
+                    next = connectQueue.peekFirst();
+                }
+                // Оставшиеся в очереди — тоже ошибка: мы не знаем, для какого
+                // из них ответ; на практике очередь пуста.
+                if (next != null) {
+                    synchronized (connectLock) {
+                        CompletableFuture<String> f;
+                        while ((f = connectQueue.pollFirst()) != null) {
+                            f.completeExceptionally(new IOException(reason));
+                        }
+                    }
+                }
+
                 if (listener != null) listener.onConnectError(reason);
             }
             case MessageUtil.T_DISCONNECTED -> {
+                // Сессия завершена на сервере. Relay-соединение живое.
                 currentSession.set(null);
                 String reason = MessageUtil.optString(o, "reason", "");
-                if (listener != null) listener.onDisconnectedFromServer(reason);
+                if (listener != null) listener.onSessionEnded(reason);
             }
             default -> {
                 // Неизвестные сообщения игнорируем — протокол расширяемый.
@@ -307,21 +406,30 @@ public class RelayClient implements AutoCloseable {
         return result;
     }
 
-    /** Завершает все ожидающие Future и уведомляет listener об обрыве. */
-    private void scheduleDisconnect(String reason) {
-        if (!running) return;
-        running = false;
-
+    /**
+     * Завершает все pending futures с заданным исключением. Идемпотентно.
+     */
+    private void completeAllFutures(IOException error) {
         if (!registerFuture.isDone()) {
-            registerFuture.completeExceptionally(new IOException("disconnected"));
+            registerFuture.completeExceptionally(error);
         }
-        CompletableFuture<List<DeviceInfo>> df = devicesFuture.getAndSet(null);
-        if (df != null) df.completeExceptionally(new IOException("disconnected"));
-        CompletableFuture<String> cf = connectFuture.getAndSet(null);
-        if (cf != null) cf.completeExceptionally(new IOException("disconnected"));
 
-        if (listener != null && reason != null) {
-            listener.onDisconnectedFromServer(reason);
+        synchronized (devicesLock) {
+            CompletableFuture<List<DeviceInfo>> f;
+            while ((f = devicesQueue.pollFirst()) != null) {
+                f.completeExceptionally(error);
+            }
+        }
+
+        synchronized (connectLock) {
+            CompletableFuture<String> f;
+            while ((f = connectQueue.pollFirst()) != null) {
+                f.completeExceptionally(error);
+            }
+        }
+
+        if (listener != null) {
+            listener.onConnectionLost(error.getMessage());
         }
     }
 }

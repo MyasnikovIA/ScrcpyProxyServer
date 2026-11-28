@@ -82,6 +82,15 @@ public final class RegisteredAndroid {
         return pendingConnRequests.remove(sessionId) != null;
     }
 
+    /**
+     * Принудительно очищает pending-запись (без проверки факта потребления).
+     * Нужно при любом закрытии сессии, чтобы не копить утечку, если Android
+     * не ответил на conn_request.
+     */
+    public void clearPendingConnRequest(String sessionId) {
+        pendingConnRequests.remove(sessionId);
+    }
+
     @Override
     public String toString() {
         return "Android[" + name + "]";

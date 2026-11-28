@@ -23,6 +23,12 @@ public class ServerConfig {
     /** Таймаут бездействия сессии, после которого она принудительно закрывается. */
     private long sessionIdleTimeoutMs = 30L * 60 * 1000; // 30 минут
 
+    /**
+     * Таймаут ожидания ответа Android-а на conn_request (conn_request_ack), мс.
+     * Это отдельный короткий таймаут — не путать с idle-таймаутом сессии.
+     */
+    private long connectAckTimeoutMs = 30_000;
+
     /** Таймаут ожидания второго сокета data-канала (пары), мс. */
     private long channelPairTimeoutMs = 30_000;
 
@@ -48,6 +54,9 @@ public class ServerConfig {
 
     public long getSessionIdleTimeoutMs() { return sessionIdleTimeoutMs; }
     public void setSessionIdleTimeoutMs(long t) { this.sessionIdleTimeoutMs = t; }
+
+    public long getConnectAckTimeoutMs() { return connectAckTimeoutMs; }
+    public void setConnectAckTimeoutMs(long t) { this.connectAckTimeoutMs = t; }
 
     public long getChannelPairTimeoutMs() { return channelPairTimeoutMs; }
     public void setChannelPairTimeoutMs(long t) { this.channelPairTimeoutMs = t; }

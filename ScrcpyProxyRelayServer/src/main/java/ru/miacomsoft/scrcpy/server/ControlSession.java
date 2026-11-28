@@ -4,6 +4,7 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Обработчик одного зарегистрированного control-соединения.
@@ -43,6 +44,7 @@ public final class ControlSession implements Runnable {
     public void close(String reason) {
         if (closed) return;
         closed = true;
+        cancelConnectTimeout();
         control.close();
         if (windows != null) {
             server.registry().removeWindows(windows, reason);
@@ -218,19 +220,23 @@ public final class ControlSession implements Runnable {
             boolean sent = targetAndroid.control().send(
                     MessageUtil.connRequest(session.id(), windows.name()));
             if (!sent) {
+                // Сессия ещё PENDING — Android ничего не получил, ему session_closed не нужен,
+                // но registry.closeSessionInternal отправит его всегда (это безопасно, Android
+                // проигнорирует неизвестный sessionId).
+                targetAndroid.clearPendingConnRequest(session.id());
                 registry.closeSession(session, "android_unreachable");
-                control.send(MessageUtil.connectErr("android_unreachable"));
                 windows.endConnect();
+                control.send(MessageUtil.connectErr("android_unreachable"));
                 return;
             }
 
             server.log("connect: " + windows.name() + " -> " + target
                     + " (session=" + session.id() + "), ждём подтверждения…");
 
-            // Watchdog на случай, если Android не ответит.
+            // Watchdog на случай, если Android не ответит. Отдельный короткий таймаут.
             connectTimeoutFuture = server.scheduler().schedule(
                     () -> onConnectTimeout(session),
-                    config.getSessionIdleTimeoutMs() / 1000, java.util.concurrent.TimeUnit.SECONDS);
+                    config.getConnectAckTimeoutMs(), TimeUnit.MILLISECONDS);
 
         } catch (RuntimeException e) {
             windows.endConnect();
@@ -240,12 +246,15 @@ public final class ControlSession implements Runnable {
     }
 
     private void onConnectTimeout(Session session) {
-        if (session.state() != Session.State.PENDING_CONFIRM) return;
+        // Атомарный переход PENDING_CONFIRM → CLOSED. Если ack уже успел
+        // перевести сессию в ACTIVE — просто выходим.
+        if (!session.markClosedFromPending()) return;
+
         server.log("connect timeout для session=" + session.id());
-        // Уведомляем Windows напрямую, потому что DeviceRegistry.closeSessionInternal
-        // тоже это сделает, но только если состояние всё ещё PENDING.
         session.windows().control().send(MessageUtil.connectErr("connect_timeout"));
         session.windows().endConnect();
+        // Закрытие идемпотентно, дубликатов disconnected не будет
+        // (previous уже CLOSED после markClosedFromPending).
         registry.closeSession(session, "connect_timeout");
     }
 
@@ -287,20 +296,21 @@ public final class ControlSession implements Runnable {
             return;
         }
         if (!android.consumePendingConnRequest(sessionId)) {
-            // Ответ на уже обработанный запрос или на чужой.
             control.send(MessageUtil.error("no_pending_request"));
             return;
         }
-        if (s.state() != Session.State.PENDING_CONFIRM) {
+
+        // Пытаемся атомарно перевести в ACTIVE. Если не получилось — сессия
+        // уже не PENDING_CONFIRM (закрыта по таймауту/отмене/дисконнекту).
+        if (!s.markActive()) {
             control.send(MessageUtil.error("session_not_pending"));
             return;
         }
 
         cancelConnectTimeout();
+        s.touch();
 
         if (allow) {
-            s.setState(Session.State.ACTIVE);
-            s.touch();
             s.windows().control().send(MessageUtil.connectOk(sessionId));
             s.windows().endConnect();
             server.log("session " + sessionId + " ACTIVE (" + android.name() + " approved)");

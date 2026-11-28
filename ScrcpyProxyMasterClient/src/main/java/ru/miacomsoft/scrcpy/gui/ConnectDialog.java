@@ -38,6 +38,12 @@ import java.util.concurrent.ExecutionException;
  * </ol>
  * Если пользователь ставит чекбокс «Запомнить» — пароль сохраняется в {@link Config}
  * под именем устройства и подставится в следующий раз.
+ * <p>
+ * Отмена во время полёта: TCP-запрос уже ушёл, прервать его нельзя. Вместо
+ * мгновенного {@code dispose()} ставим {@code cancelRequested}, дожидаемся
+ * ответа и, если сервер успел создать сессию, сразу её закрываем
+ * ({@link RelayClient#requestDisconnect()}). Иначе на сервере оставалась
+ * бы «висящая» активная сессия.
  */
 public class ConnectDialog extends JDialog {
 
@@ -55,6 +61,12 @@ public class ConnectDialog extends JDialog {
 
     private volatile String sessionId;
     private volatile boolean inFlight = false;
+
+    /**
+     * Пользователь нажал «Отмена»/крестик, пока запрос был в полёте.
+     * По приходу ответа закроем сессию и диалог.
+     */
+    private volatile boolean cancelRequested = false;
 
     public ConnectDialog(Window owner, RelayClient relay, Config config, String targetDevice) {
         super(owner, "Подключение к " + targetDevice, ModalityType.APPLICATION_MODAL);
@@ -182,11 +194,24 @@ public class ConnectDialog extends JDialog {
             return;
         }
 
+        cancelRequested = false;
         setBusy(true);
         statusLabel.setText("Отправка запроса на сервер…");
 
         relay.requestConnect(targetDevice, pass).whenComplete((session, ex) ->
                 SwingUtilities.invokeLater(() -> {
+                    if (cancelRequested) {
+                        // Пользователь отменил, пока запрос был в полёте.
+                        // Если сервер успел создать сессию — сразу её закрываем,
+                        // иначе на сервере осталась бы «висящая» активная сессия.
+                        if (ex == null && session != null && !session.isEmpty()) {
+                            relay.requestDisconnect();
+                        }
+                        sessionId = null;
+                        setBusy(false);
+                        dispose();
+                        return;
+                    }
                     if (ex != null) {
                         handleError(ex);
                     } else {
@@ -197,11 +222,9 @@ public class ConnectDialog extends JDialog {
 
     private void handleSuccess(String session, String pass) {
         setBusy(false);
-        // Сохраняем пароль, если пользователь поставил галку.
         if (rememberCheck.isSelected()) {
             config.rememberDevicePassword(targetDevice, pass);
         } else {
-            // если раньше был сохранён — убираем при явном отказе
             config.rememberDevicePassword(targetDevice, null);
         }
         this.sessionId = session;
@@ -211,7 +234,6 @@ public class ConnectDialog extends JDialog {
     private void handleError(Throwable ex) {
         setBusy(false);
 
-        // Разворачиваем обёртки CompletableFuture
         Throwable cause = ex;
         if (cause instanceof CompletionException && cause.getCause() != null) {
             cause = cause.getCause();
@@ -230,11 +252,25 @@ public class ConnectDialog extends JDialog {
         passwordField.requestFocusInWindow();
     }
 
+    /**
+     * Отмена.
+     * <p>
+     * Если запрос уже в полёте — нельзя прервать TCP, но можно дождаться
+     * ответа и закрыть сессию. Ставим {@link #cancelRequested} и ждём
+     * завершения future; {@code whenComplete} сделает {@code dispose()}.
+     * <p>
+     * Если запрос не в полёте — закрываем диалог сразу.
+     */
     private void onCancel() {
         if (inFlight) {
-            // Отменить запрос в полёте нельзя, но можно закрыть окно и
-            // проигнорировать поздний ответ (sessionId останется null).
-            inFlight = false;
+            if (cancelRequested) {
+                // Повторное нажатие — игнорируем, ждём ответа сервера.
+                return;
+            }
+            cancelRequested = true;
+            cancelBtn.setEnabled(false);
+            statusLabel.setText("Отмена, ожидание ответа сервера…");
+            return;
         }
         dispose();
     }
@@ -245,7 +281,9 @@ public class ConnectDialog extends JDialog {
         passwordField.setEnabled(!busy);
         rememberCheck.setEnabled(!busy);
         showPasswordCheck.setEnabled(!busy);
-        cancelBtn.setText(busy ? "Закрыть" : "Отмена");
+        // При busy кнопка «Отмена» остаётся доступной, но обрабатывается
+        // особым образом (см. onCancel): ждём ответа, затем закрываем сессию.
+        cancelBtn.setEnabled(!cancelRequested);
         progress.setVisible(busy);
         if (busy) {
             statusLabel.setText("Ожидание подтверждения на устройстве…");
@@ -261,7 +299,7 @@ public class ConnectDialog extends JDialog {
     /** Показать промежуточное состояние «жду ответа Android». */
     public void showPendingState() {
         SwingUtilities.invokeLater(() -> {
-            if (isDisplayable() && inFlight) {
+            if (isDisplayable() && inFlight && !cancelRequested) {
                 statusLabel.setText("Ожидание подтверждения на устройстве…");
             }
         });

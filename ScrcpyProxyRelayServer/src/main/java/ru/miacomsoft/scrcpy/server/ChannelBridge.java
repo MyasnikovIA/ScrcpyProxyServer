@@ -13,7 +13,9 @@ import java.net.Socket;
  * <p>
  * Корректный EOF: после вычитывания входного потока вызывается
  * {@code shutdownOutput()} на выходном сокете, чтобы противоположная сторона
- * получила EOF и разблокировала свой встречный {@code read()}. Сокеты целиком
+ * получила EOF и разблокировала свой встречный {@code read()}. Входной поток
+ * сокета <b>не закрывается</b> (закрытие входного потока сокета закрывает
+ * весь сокет по контракту Java — это ломает half-close). Сокеты целиком
  * закрываются в {@code finally} после завершения обоих потоков.
  */
 public final class ChannelBridge {
@@ -36,7 +38,6 @@ public final class ChannelBridge {
         Socket win = slot.windowsSocket();
         Socket andr = slot.androidSocket();
         if (win == null || andr == null) {
-            // Не должно происходить: bridge создаётся только для PAIRED-слота.
             slot.close();
             return;
         }
@@ -55,7 +56,6 @@ public final class ChannelBridge {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
-            // Закрываем оба сокета и слот, удаляем из сессии.
             slot.close();
             session.removeChannel(slot.channelNumber());
         }
@@ -67,7 +67,11 @@ public final class ChannelBridge {
 
     private void copy(Socket from, Socket to, String tag) {
         byte[] buf = new byte[BUFFER_SIZE];
-        try (InputStream in = from.getInputStream()) {
+        try {
+            // ВАЖНО: InputStream не оборачиваем в try-with-resources и не закрываем.
+            // Закрытие входного потока сокета закрывает весь сокет (контракт Java),
+            // что ломает half-close и может оборвать встречное направление.
+            InputStream in = from.getInputStream();
             OutputStream out = to.getOutputStream();
             int n;
             while ((n = in.read(buf)) != -1) {

@@ -72,7 +72,7 @@ public final class RelayServer {
         this.serverSocket = ss;
         this.running = true;
 
-        scheduler.scheduleAtFixedRate(this::idleSweep, 60, 60, TimeUnit.SECONDS);
+        scheduler.scheduleAtFixedRate(this::idleSweepSafe, 60, 60, TimeUnit.SECONDS);
 
         Thread t = new Thread(this::acceptLoop, "relay-accept");
         t.setDaemon(true);
@@ -210,10 +210,22 @@ public final class RelayServer {
             return;
         }
 
+        // Между attach и подтверждением сессию могли закрыть.
+        // Если это произошло — закрываем слот и сообщаем ошибкой.
+        if (session.isClosed()) {
+            slot.close();
+            session.removeChannel(channel);
+            sendAndClose(sock, MessageUtil.channelErr("session_not_found"));
+            return;
+        }
+
         // Подтверждаем канал этому сокету
         boolean ok = sendRaw(sock, MessageUtil.channelOk(sessionId, channel));
         if (!ok) {
+            // Не удалось подтвердить — слот закрываем и убираем из Session.channels,
+            // иначе повторный open_channel с тем же номером получит мёртвый слот.
             slot.close();
+            session.removeChannel(channel);
             return;
         }
 
@@ -251,13 +263,26 @@ public final class RelayServer {
     // Idle sweep
     // ==================================================================
 
+    /**
+     * Обёртка, чтобы {@link RuntimeException} не убивал {@code scheduleAtFixedRate}
+     * (по контракту Executors при исключении периодическая задача отменяется).
+     */
+    private void idleSweepSafe() {
+        try {
+            idleSweep();
+        } catch (RuntimeException e) {
+            log("idleSweep error: " + e);
+        }
+    }
+
     private void idleSweep() {
         long now = System.currentTimeMillis();
         long timeout = config.getSessionIdleTimeoutMs();
         for (Session s : registry.allSessions()) {
             if (now - s.lastActivity() > timeout) {
                 log("idle: закрываю session=" + s.id());
-                s.windows().control().send(MessageUtil.disconnected("idle_timeout"));
+                // Уведомления (disconnected для ACTIVE) отправит closeSessionInternal.
+                // Дублировать здесь не нужно.
                 s.windows().endConnect();
                 registry.closeSession(s, "idle_timeout");
             }

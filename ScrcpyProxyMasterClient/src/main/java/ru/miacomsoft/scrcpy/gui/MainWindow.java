@@ -30,6 +30,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Главное окно Windows-клиента.
@@ -62,10 +65,18 @@ public class MainWindow extends JFrame {
     private RelayClient relay;
     private LocalAdbBridge bridge;
     private ConnectDialog activeConnectDialog;
+    private volatile Process scrcpyProcess;
 
     // --- состояние ---
     private final List<RelayClient.DeviceInfo> devices = new ArrayList<>();
-    private volatile boolean suppressDisconnectEvent = false;
+    private volatile boolean suppressConnectionLost = false;
+    private volatile boolean exiting = false;
+
+    /** Один auto-reconnect в полёте за раз. */
+    private final AtomicBoolean reconnecting = new AtomicBoolean(false);
+    private final AtomicInteger reconnectAttempt = new AtomicInteger(0);
+    /** Защита от параллельных connectRelayAndBridge. */
+    private final AtomicBoolean connecting = new AtomicBoolean(false);
 
     public MainWindow() {
         super("Scrcpy Proxy — Windows Client");
@@ -82,7 +93,7 @@ public class MainWindow extends JFrame {
         });
 
         if (config.isConfigured()) {
-            SwingUtilities.invokeLater(this::startupConnection);
+            SwingUtilities.invokeLater(() -> connectRelayAndBridge(true));
         } else {
             setStatus("Настройте подключение (кнопка «Настройки»).");
             appendLog("Конфигурация не задана. Откройте «Настройки».");
@@ -146,59 +157,143 @@ public class MainWindow extends JFrame {
     }
 
     // ==================================================================
-    // Запуск и остановка сети
+    // Установка / закрытие сети
     // ==================================================================
 
-    private void startupConnection() {
-        try {
-            connectRelayAndBridge();
-        } catch (Exception e) {
-            setStatus("Не удалось подключиться к relay: " + e.getMessage());
-            appendLog("Ошибка подключения к relay: " + e.getMessage());
-            JOptionPane.showMessageDialog(this,
-                    "Не удалось подключиться к relay:\n" + e.getMessage(),
-                    "Ошибка", JOptionPane.ERROR_MESSAGE);
-        }
-    }
+    /**
+     * Открывает relay-соединение и поднимает локальный ADB-форвардер.
+     * Сетевые операции выполняются в фоновом потоке; EDT не блокируется.
+     * По завершении поля {@link #relay} и {@link #bridge} выставляются
+     * через {@code invokeLater}.
+     *
+     * @param showErrorDialog показывать модальный диалог при ошибке
+     *                        (только для явных пользовательских действий:
+     *                        старт приложения, «Настройки»)
+     */
+    private void connectRelayAndBridge(boolean showErrorDialog) {
+        if (exiting) return;
+        if (!connecting.compareAndSet(false, true)) return;
 
-    private void connectRelayAndBridge() throws Exception {
-        closeNetwork();
-
-        relay = new RelayClient(
-                config.getRelayHost(),
-                config.getRelayPort(),
-                config.getClientName(),
-                config.getClientPassword(),
-                new RelayListener());
-
+        appendLog("Подключение к relay " + config.getRelayHost() + ":" + config.getRelayPort() + "…");
         setStatus("Подключение к relay " + config.getRelayHost() + ":" + config.getRelayPort() + "…");
-        relay.connect();  // бросит IOException при провале регистрации
 
-        bridge = new LocalAdbBridge(relay, config.getLocalPort(), new BridgeListener());
-        bridge.start();
+        Thread t = new Thread(() -> {
+            RelayClient newRelay = null;
+            LocalAdbBridge newBridge = null;
+            try {
+                newRelay = new RelayClient(
+                        config.getRelayHost(),
+                        config.getRelayPort(),
+                        config.getClientName(),
+                        config.getClientPassword(),
+                        new RelayListener());
+                newRelay.connect(); // бросит IOException при провале регистрации
 
-        setStatus("Подключено к relay. Локальный ADB: 127.0.0.1:" + config.getLocalPort());
-        appendLog("Регистрация на relay прошла успешно.");
-        appendLog("Локальный ADB-форвардер: 127.0.0.1:" + config.getLocalPort());
+                newBridge = new LocalAdbBridge(newRelay, config.getLocalPort(), new BridgeListener());
+                newBridge.start();
+            } catch (Exception e) {
+                RelayClient finalRelay = newRelay;
+                SwingUtilities.invokeLater(() -> {
+                    connecting.set(false);
+                    setStatus("Не удалось подключиться к relay: " + e.getMessage());
+                    appendLog("Ошибка подключения к relay: " + e.getMessage());
+                    if (finalRelay != null) {
+                        try { finalRelay.close(); } catch (RuntimeException ignored) {}
+                    }
+                    if (showErrorDialog) {
+                        JOptionPane.showMessageDialog(this,
+                                "Не удалось подключиться к relay:\n" + e.getMessage(),
+                                "Ошибка", JOptionPane.ERROR_MESSAGE);
+                    } else {
+                        // auto-reconnect: без модального окна, планируем следующую попытку
+                        reconnecting.set(false);
+                        scheduleReconnect();
+                    }
+                });
+                return;
+            }
 
-        onRefresh(); // запросим первичный список
+            RelayClient finalRelay = newRelay;
+            LocalAdbBridge finalBridge = newBridge;
+            SwingUtilities.invokeLater(() -> {
+                connecting.set(false);
+                reconnectAttempt.set(0);
+                reconnecting.set(false);
+
+                // Заменяем сетевые компоненты только после успешного старта.
+                closeNetworkQuiet();
+                relay = finalRelay;
+                bridge = finalBridge;
+
+                setStatus("Подключено к relay. Локальный ADB: 127.0.0.1:" + config.getLocalPort());
+                appendLog("Регистрация на relay прошла успешно.");
+                appendLog("Локальный ADB-форвардер: 127.0.0.1:" + config.getLocalPort());
+
+                updateButtons();
+                onRefresh();
+            });
+        }, "relay-connect");
+        t.setDaemon(true);
+        t.start();
     }
 
+    /**
+     * Планирует auto-reconnect с backoff. Не более одной попытки в полёте.
+     */
+    private void scheduleReconnect() {
+        if (exiting) return;
+        if (!reconnecting.compareAndSet(false, true)) return;
+
+        int attempt = reconnectAttempt.incrementAndGet();
+        long delayMs = Math.min(30_000L, 3_000L * attempt);
+        appendLog("Переподключение через " + (delayMs / 1000) + " с (попытка " + attempt + ")…");
+        setStatus("Переподключение к relay через " + (delayMs / 1000) + " с…");
+
+        Thread t = new Thread(() -> {
+            try {
+                Thread.sleep(delayMs);
+            } catch (InterruptedException e) {
+                reconnecting.set(false);
+                return;
+            }
+            SwingUtilities.invokeLater(() -> {
+                if (exiting) {
+                    reconnecting.set(false);
+                    return;
+                }
+                reconnecting.set(false);
+                connectRelayAndBridge(false);
+            });
+        }, "relay-reconnect");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Немедленное закрытие сети без побочных эффектов auto-reconnect.
+     * При явном вызове выставляет {@link #suppressConnectionLost}, чтобы
+     * локальный {@code onConnectionLost} от {@link RelayClient#close()}
+     * не запустил реконнект.
+     */
     private void closeNetwork() {
+        suppressConnectionLost = true;
+        try {
+            closeNetworkQuiet();
+        } finally {
+            suppressConnectionLost = false;
+        }
+        updateButtons();
+    }
+
+    private void closeNetworkQuiet() {
         if (bridge != null) {
-            bridge.close();
+            try { bridge.close(); } catch (RuntimeException ignored) {}
             bridge = null;
         }
         if (relay != null) {
-            suppressDisconnectEvent = true;
-            try {
-                relay.close();
-            } finally {
-                relay = null;
-                suppressDisconnectEvent = false;
-            }
+            try { relay.close(); } catch (RuntimeException ignored) {}
+            relay = null;
         }
-        updateButtons();
     }
 
     private void onExit() {
@@ -207,8 +302,10 @@ public class MainWindow extends JFrame {
                 "Выход", JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
         if (res != JOptionPane.OK_OPTION) return;
 
+        exiting = true;
+        killScrcpy();
         if (relay != null && relay.getCurrentSession() != null) {
-            relay.requestDisconnect();
+            try { relay.requestDisconnect(); } catch (RuntimeException ignored) {}
         }
         closeNetwork();
         dispose();
@@ -224,14 +321,9 @@ public class MainWindow extends JFrame {
         if (!saved) return;
 
         appendLog("Настройки сохранены, переподключение к relay…");
-        SwingUtilities.invokeLater(() -> {
-            try {
-                connectRelayAndBridge();
-            } catch (Exception e) {
-                setStatus("Ошибка переподключения: " + e.getMessage());
-                appendLog("Ошибка: " + e.getMessage());
-            }
-        });
+        // Явное действие пользователя — переспрашиваем сеть, кнопки не блокируем.
+        closeNetwork();
+        connectRelayAndBridge(true);
     }
 
     private void onRefresh() {
@@ -287,10 +379,10 @@ public class MainWindow extends JFrame {
 
         appendLog("Подключение к «" + target + "» установлено, session=" + session);
 
-        // ВАЖНО: Проверяем, жив ли мост. Если он упал после 10 ошибок — перезапускаем.
+        // Проверяем, жив ли мост. Если он упал после 10 ошибок — перезапускаем.
         if (bridge == null || !bridge.isRunning()) {
             try {
-                appendLog("Перезапуск локального ADB-форвардера...");
+                appendLog("Перезапуск локального ADB-форвардера…");
                 bridge = new LocalAdbBridge(relay, config.getLocalPort(), new BridgeListener());
                 bridge.start();
             } catch (IOException e) {
@@ -313,9 +405,12 @@ public class MainWindow extends JFrame {
                 "Отключение", JOptionPane.OK_CANCEL_OPTION);
         if (res != JOptionPane.OK_OPTION) return;
 
+        // Локально останавливаем scrcpy сразу — иначе он будет висеть.
+        killScrcpy();
+
         relay.requestDisconnect();
         appendLog("Запрошено отключение сессии.");
-        setStatus("Сессия закрыта. Локальный ADB остаётся доступным.");
+        setStatus("Отключение…");
         updateButtons();
     }
 
@@ -325,6 +420,7 @@ public class MainWindow extends JFrame {
 
     private void launchScrcpy() {
         final String localAddr = "127.0.0.1:" + config.getLocalPort();
+        killScrcpy(); // на всякий случай, если был старый
 
         Thread t = new Thread(() -> {
             try {
@@ -340,11 +436,26 @@ public class MainWindow extends JFrame {
                     appendLog("adb connect завершился с кодом " + rc);
                 }
 
-                // 3) Ожидание готовности
-                appendLog("Ожидание готовности устройства…");
-                int waitRc = runProcess("adb", "-s", localAddr, "wait-for-device");
+                // 3) Ожидание готовности с таймаутом
+                appendLog("Ожидание готовности устройства (до 20 с)…");
+                int waitRc = runProcessWithTimeout(20_000L,
+                        "adb", "-s", localAddr, "wait-for-device");
+                if (waitRc == -2) {
+                    appendLog("ВНИМАНИЕ: таймаут ожидания устройства. Проверьте, "
+                            + "выполнен ли 'adb tcpip 5555' на самом Android.");
+                    // Отключаемся от сервера — дальше scrcpy бесполезен.
+                    SwingUtilities.invokeLater(() -> {
+                        if (relay != null && relay.isConnected()) {
+                            relay.requestDisconnect();
+                        }
+                        setStatus("Устройство не ответило по ADB. Сессия закрывается.");
+                        updateButtons();
+                    });
+                    return;
+                }
                 if (waitRc != 0) {
-                    appendLog("ВНИМАНИЕ: Устройство не ответило (offline). Проверьте, выполнен ли 'adb tcpip 5555' на самом Android.");
+                    appendLog("ВНИМАНИЕ: Устройство не ответило (offline). "
+                            + "Проверьте, выполнен ли 'adb tcpip 5555' на самом Android.");
                 }
 
                 // 4) Формирование команды запуска scrcpy
@@ -357,7 +468,6 @@ public class MainWindow extends JFrame {
                 cmd.add("-s");
                 cmd.add(localAddr);
 
-                // Добавляем пользовательские аргументы (например: --keyboard=uhid)
                 String extraArgs = config.getScrcpyArgs();
                 if (extraArgs != null && !extraArgs.trim().isEmpty()) {
                     String[] parts = extraArgs.trim().split("\\s+");
@@ -367,13 +477,17 @@ public class MainWindow extends JFrame {
                 ProcessBuilder pb = new ProcessBuilder(cmd);
                 pb.inheritIO();
                 Process p = pb.start();
+                scrcpyProcess = p;
                 appendLog("scrcpy запущен: " + String.join(" ", cmd));
                 int scrcpyRc = p.waitFor();
                 appendLog("scrcpy завершился с кодом " + scrcpyRc);
 
-                // 5) Завершение сессии
+                // 5) Завершение сессии. Если это тот же процесс — сбрасываем поле.
+                if (scrcpyProcess == p) scrcpyProcess = null;
+
                 SwingUtilities.invokeLater(() -> {
-                    if (relay != null && relay.isConnected()) {
+                    if (exiting) return;
+                    if (relay != null && relay.isConnected() && relay.getCurrentSession() != null) {
                         relay.requestDisconnect();
                     }
                     setStatus("scrcpy завершён, сессия закрыта.");
@@ -388,6 +502,20 @@ public class MainWindow extends JFrame {
         t.start();
     }
 
+    private void killScrcpy() {
+        Process p = scrcpyProcess;
+        scrcpyProcess = null;
+        if (p == null || !p.isAlive()) return;
+        try {
+            p.destroy();
+            if (!p.waitFor(2, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private int runProcess(String... cmd) {
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
@@ -395,6 +523,27 @@ public class MainWindow extends JFrame {
             pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
             Process p = pb.start();
             return p.waitFor();
+        } catch (Exception e) {
+            appendLog("Не удалось выполнить " + String.join(" ", cmd) + ": " + e.getMessage());
+            return -1;
+        }
+    }
+
+    /**
+     * Вариант {@link #runProcess} с таймаутом. Возвращает код процесса,
+     * {@code -1} при ошибке запуска и {@code -2} при таймауте.
+     */
+    private int runProcessWithTimeout(long timeoutMs, String... cmd) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
+            Process p = pb.start();
+            if (!p.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
+                return -2;
+            }
+            return p.exitValue();
         } catch (Exception e) {
             appendLog("Не удалось выполнить " + String.join(" ", cmd) + ": " + e.getMessage());
             return -1;
@@ -431,7 +580,8 @@ public class MainWindow extends JFrame {
 
         @Override
         public void onDeviceListChanged() {
-            SwingUtilities.invokeLater(() -> appendLog("Список устройств изменился, обновляем…"));
+            SwingUtilities.invokeLater(() ->
+                    appendLog("Список устройств изменился, обновляем…"));
         }
 
         @Override
@@ -462,25 +612,32 @@ public class MainWindow extends JFrame {
         }
 
         @Override
-        public void onDisconnectedFromServer(String reason) {
+        public void onSessionEnded(String reason) {
+            // Сервер прислал disconnected: сессия закрыта, relay жив.
             SwingUtilities.invokeLater(() -> {
-                if (suppressDisconnectEvent) return;
-                appendLog("Соединение с relay потеряно: " + reason);
-                setStatus("Отключено от relay: " + reason);
-                closeNetwork();
-                // Автоматически пробуем переподключиться через 3 секунды.
-                new Thread(() -> {
-                    try {
-                        Thread.sleep(3000);
-                    } catch (InterruptedException ignored) {}
-                    SwingUtilities.invokeLater(() -> {
-                        if (!isDisplayable()) return;
-                        appendLog("Попытка переподключения…");
-                        startupConnection();
-                    });
-                }, "relay-reconnect").start();
+                if (exiting) return;
+                appendLog("Сессия завершена: " + (reason == null || reason.isEmpty() ? "—" : reason));
+                killScrcpy();
+                setStatus("Сессия закрыта (" + (reason == null || reason.isEmpty() ? "—" : reason) + ").");
+                updateButtons();
             });
         }
+
+        @Override
+        public void onConnectionLost(String reason) {
+            // Потеряна связь с relay (IOException в reader или send). Нужен реконнект.
+            SwingUtilities.invokeLater(() -> handleConnectionLost(reason));
+        }
+    }
+
+    private void handleConnectionLost(String reason) {
+        if (exiting) return;
+        if (suppressConnectionLost) return;
+
+        appendLog("Соединение с relay потеряно: " + (reason == null ? "—" : reason));
+        setStatus("Отключено от relay: " + (reason == null ? "—" : reason));
+        closeNetwork();
+        scheduleReconnect();
     }
 
     // ==================================================================
@@ -515,7 +672,8 @@ public class MainWindow extends JFrame {
             SwingUtilities.invokeLater(() -> {
                 appendLog("[bridge] Достигнут лимит ошибок. Принудительное отключение.");
                 setStatus("Сессия разорвана из-за ошибок. Подключитесь вручную.");
-                if (relay != null && relay.isConnected()) {
+                killScrcpy();
+                if (relay != null && relay.isConnected() && relay.getCurrentSession() != null) {
                     relay.requestDisconnect();
                 }
                 updateButtons();

@@ -59,6 +59,8 @@ public final class DeviceRegistry {
         if (previous != null) {
             // Чистим предыдущий: закрываем все сессии и control.
             cleanupAndroid(previous, "duplicate_registration");
+            Listener l = listener;
+            if (l != null) l.onAndroidRemoved(previous);
         }
         Listener l = listener;
         if (l != null) l.onAndroidRegistered(fresh);
@@ -106,6 +108,8 @@ public final class DeviceRegistry {
         RegisteredWindows previous = windows.put(name, fresh);
         if (previous != null) {
             cleanupWindows(previous, "duplicate_registration");
+            Listener l = listener;
+            if (l != null) l.onWindowsRemoved(previous);
         }
         Listener l = listener;
         if (l != null) l.onWindowsRegistered(fresh);
@@ -176,10 +180,19 @@ public final class DeviceRegistry {
         closeSessionInternal(s, reason);
     }
 
+    /**
+     * Ядро закрытия. Идемпотентно: сессию закроет ровно один поток
+     * (атомарный переход в CLOSED), уведомления уйдут один раз.
+     * <ul>
+     *   <li>{@code session_closed} Android-у — всегда (он должен прибрать локальные коннекты к adbd);</li>
+     *   <li>{@code disconnected} Windows-у — только если предыдущее состояние было {@code ACTIVE};</li>
+     *   <li>для {@code PENDING_CONFIRM} Windows уже получил {@code connect_err} в ControlSession;</li>
+     *   <li>{@code pendingConnRequests} Android-а очищается, чтобы не копить утечку.</li>
+     * </ul>
+     */
     private void closeSessionInternal(Session s, String reason) {
-        // Делаем операцию идемпотентной.
-        boolean wasActive = !s.isClosed();
-        s.setState(Session.State.CLOSED);
+        Session.State previous = s.getAndSetClosed();
+        if (previous == Session.State.CLOSED) return; // уже закрыта другим потоком
 
         // Закрываем все data-каналы.
         List<ChannelSlot> channels = new ArrayList<>(s.channels().values());
@@ -190,6 +203,8 @@ public final class DeviceRegistry {
 
         // Снимаем ссылки.
         s.android().removeSession(s.id());
+        s.android().clearPendingConnRequest(s.id());
+
         RegisteredWindows w = s.windows();
         if (w != null && w.currentSession() == s) {
             w.clearCurrentSession();
@@ -201,10 +216,9 @@ public final class DeviceRegistry {
         } catch (RuntimeException ignored) {
         }
 
-        // Уведомляем Windows, если сессия была активной (закрытие PENDING_CONFIRM
-        // означает, что подключение вообще не состоялось — это уже обработано
-        // в connect_err, не нужно дублировать disconnected).
-        if (wasActive && s.state() == Session.State.CLOSED) {
+        // Уведомляем Windows только если сессия реально была рабочей (ACTIVE).
+        // В состоянии PENDING_CONFIRM Windows уже получил connect_err из ControlSession.
+        if (previous == Session.State.ACTIVE && w != null) {
             try {
                 w.control().send(MessageUtil.disconnected(reason));
             } catch (RuntimeException ignored) {

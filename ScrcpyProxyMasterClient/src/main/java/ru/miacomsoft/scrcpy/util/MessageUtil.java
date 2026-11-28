@@ -24,6 +24,11 @@ public final class MessageUtil {
     public static final String T_CONNECT_PENDING  = "connect_pending";// android ещё не ответил
     public static final String T_CHANNEL_OK       = "channel_ok";
     public static final String T_CHANNEL_ERR      = "channel_err";
+    /**
+     * Сессия завершена на сервере (user_disconnect, idle_timeout, rejected_by_user,
+     * replaced_by_new_connect, android_disconnected и т. п.). Relay-соединение
+     * при этом остаётся живым — это НЕ потеря связи с сервером.
+     */
     public static final String T_DISCONNECTED     = "disconnected";
     public static final String T_DEVICE_LIST_CHANGED = "device_list_changed"; // push
 
